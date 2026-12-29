@@ -1,0 +1,17 @@
+{
+  "app": "telegram-tv",
+  "version": "0.1.1",
+  "build": "20261229-171752",
+  "minShell": 1,
+  "notes": "In-App OTA self-updater",
+  "js": {
+    "path": "bundles/0.1.1-b1193f57/app.js",
+    "sha256": "b1193f577b081cb2b2c8336b0a312d217aa5f59ac900f4da62e19d9702293c14",
+    "bytes": 1317680
+  },
+  "css": {
+    "path": "bundles/0.1.1-b1193f57/app.css",
+    "sha256": "54b14546b9d172e2df293fa2e32b1b2a8baaea442c7a9a6793093a6478d3c033",
+    "bytes": 15755
+  }
+}

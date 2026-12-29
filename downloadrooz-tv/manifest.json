@@ -1,0 +1,17 @@
+{
+  "app": "downloadrooz-tv",
+  "version": "0.1.3",
+  "build": "20261229-171821",
+  "minShell": 1,
+  "notes": "Tizen 4.0 HLS buffer + My List fixes + In-App OTA self-updater",
+  "js": {
+    "path": "bundles/0.1.3-19d444c8/app.js",
+    "sha256": "19d444c8f13cda5e2a8206567d33559bcbe9c9bdf98af2d6776d960acde93465",
+    "bytes": 353670
+  },
+  "css": {
+    "path": "bundles/0.1.3-19d444c8/app.css",
+    "sha256": "560dc95494be2b2206985ca0b0cdb2e65d2d2e46d801bbb3f5d132fdae00f29e",
+    "bytes": 37237
+  }
+}

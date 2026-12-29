@@ -1,0 +1,17 @@
+{
+  "app": "30nama-tv",
+  "version": "0.3.3",
+  "build": "20261229-171750",
+  "minShell": 1,
+  "notes": "Tizen 4.0 HLS buffer fixes + In-App OTA self-updater",
+  "js": {
+    "path": "bundles/0.3.3-0d5d3327/app.js",
+    "sha256": "0d5d33278b2828f8194fcec49302af99de7646a05691edfbb3fb016ec920b169",
+    "bytes": 432769
+  },
+  "css": {
+    "path": "bundles/0.3.3-0d5d3327/app.css",
+    "sha256": "1d81aa4923ae8642a3d66a78761a174841bf60d97f2cac0aa6c1b7a8bb243deb",
+    "bytes": 25949
+  }
+}
