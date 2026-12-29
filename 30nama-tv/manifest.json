@@ -1,16 +1,16 @@
 {
   "app": "30nama-tv",
-  "version": "0.3.4",
-  "build": "20261229-210436",
+  "version": "0.3.5",
+  "build": "20261229-213957",
   "minShell": 1,
-  "notes": "Fix AI subtitle model oscillation/slowness and shifted timing (v0.3.4)",
+  "notes": "Fast sprint-first (~4-7 s) + 220-cue background AI subtitle streaming (v0.3.5)",
   "js": {
-    "path": "bundles/0.3.4-39233b80/app.js",
-    "sha256": "39233b80b1f949cffbe244f966557a095b48a574240e04ac60f8e64887665a3a",
-    "bytes": 437715
+    "path": "bundles/0.3.5-f7bfd4a9/app.js",
+    "sha256": "f7bfd4a95100fbc4c310f05c85459b9e10674a5bb8901fa686ae64c0cbe7285f",
+    "bytes": 442063
   },
   "css": {
-    "path": "bundles/0.3.4-39233b80/app.css",
+    "path": "bundles/0.3.5-f7bfd4a9/app.css",
     "sha256": "1d81aa4923ae8642a3d66a78761a174841bf60d97f2cac0aa6c1b7a8bb243deb",
     "bytes": 25949
   }
