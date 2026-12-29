@@ -1,16 +1,16 @@
 {
   "app": "30nama-tv",
-  "version": "0.3.3",
-  "build": "20261229-173613",
+  "version": "0.3.4",
+  "build": "20261229-210436",
   "minShell": 1,
-  "notes": "Auto-publish OTA updates to tv-updates via GitHub Actions on every push",
+  "notes": "Fix AI subtitle model oscillation/slowness and shifted timing (v0.3.4)",
   "js": {
-    "path": "bundles/0.3.3-7773434a/app.js",
-    "sha256": "7773434ab3601b582ad9d09ec1326dabcd9b9788036d21d2b0d1da5878d8876e",
-    "bytes": 432769
+    "path": "bundles/0.3.4-39233b80/app.js",
+    "sha256": "39233b80b1f949cffbe244f966557a095b48a574240e04ac60f8e64887665a3a",
+    "bytes": 437715
   },
   "css": {
-    "path": "bundles/0.3.3-7773434a/app.css",
+    "path": "bundles/0.3.4-39233b80/app.css",
     "sha256": "1d81aa4923ae8642a3d66a78761a174841bf60d97f2cac0aa6c1b7a8bb243deb",
     "bytes": 25949
   }
