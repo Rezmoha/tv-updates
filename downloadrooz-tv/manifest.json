@@ -1,16 +1,16 @@
 {
   "app": "downloadrooz-tv",
-  "version": "0.1.4",
-  "build": "20261229-210439",
+  "version": "0.1.5",
+  "build": "20261229-214000",
   "minShell": 1,
-  "notes": "Fix AI subtitle model oscillation/slowness and shifted timing (v0.1.4)",
+  "notes": "Fast sprint-first (~4-7 s) + 220-cue background AI subtitle streaming (v0.1.5)",
   "js": {
-    "path": "bundles/0.1.4-1c58060c/app.js",
-    "sha256": "1c58060c088c6d6c0e3ca713ae9aae04dabd29b63f253cf649adb4a437758a38",
-    "bytes": 358342
+    "path": "bundles/0.1.5-807f9321/app.js",
+    "sha256": "807f9321e2c845028394b071940837f4d81e15cf81b12b136c30e202d278c2c7",
+    "bytes": 362680
   },
   "css": {
-    "path": "bundles/0.1.4-1c58060c/app.css",
+    "path": "bundles/0.1.5-807f9321/app.css",
     "sha256": "560dc95494be2b2206985ca0b0cdb2e65d2d2e46d801bbb3f5d132fdae00f29e",
     "bytes": 37237
   }
