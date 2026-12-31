@@ -1,16 +1,16 @@
 {
   "app": "telegram-tv",
-  "version": "0.2.0",
-  "build": "20261231-191415",
+  "version": "0.2.1",
+  "build": "20261231-193812",
   "minShell": 1,
-  "notes": "Add v0.2.0: AI Persian subs, dual subs, Blue replay, speed, Movie Library, Saved shortcut, silent OT",
+  "notes": "v0.2.1: preserve optional config.json keys in WGT build and clarify update instructions",
   "js": {
-    "path": "bundles/0.2.0-8f987b4e/app.js",
-    "sha256": "8f987b4e6f94f86cac9c2386e73096ca5d55b62a7bf3ea541622c918f2c7e06b",
+    "path": "bundles/0.2.1-86310cf3/app.js",
+    "sha256": "86310cf3bc68591aca5f73c6cde69e4b89e0575289c3ba35c49a4c3af7038a19",
     "bytes": 1412522
   },
   "css": {
-    "path": "bundles/0.2.0-8f987b4e/app.css",
+    "path": "bundles/0.2.1-86310cf3/app.css",
     "sha256": "86d7aeb6687eb548c4b32a1f20b0f2819e50ffcdd33e5c5346bb06cda65e9b45",
     "bytes": 19329
   }
