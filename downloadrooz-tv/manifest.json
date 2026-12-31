@@ -1,17 +1,17 @@
 {
   "app": "downloadrooz-tv",
-  "version": "0.1.7",
-  "build": "20261231-160445",
+  "version": "0.2.0",
+  "build": "20261231-191400",
   "minShell": 1,
-  "notes": "Fix Tizen 4.0 active-GOP back-buffer eviction stall and hole-nudge rewind (v0.1.7)",
+  "notes": "v0.2.0: TMDB Bearer auth & cast, Letterboxd Taste Engine, live subtitle panel/dual subs/replay/speed",
   "js": {
-    "path": "bundles/0.1.7-e52deefc/app.js",
-    "sha256": "e52deefcc53e1bc5cd0730f0f5489a29e7517b7fe66395026c94b354f377c8f5",
-    "bytes": 367438
+    "path": "bundles/0.2.0-630b4db3/app.js",
+    "sha256": "630b4db3a0dcf0a66877283eb1368a9bbc51499a9ee9429042846c81104976d3",
+    "bytes": 425852
   },
   "css": {
-    "path": "bundles/0.1.7-e52deefc/app.css",
-    "sha256": "560dc95494be2b2206985ca0b0cdb2e65d2d2e46d801bbb3f5d132fdae00f29e",
-    "bytes": 37237
+    "path": "bundles/0.2.0-630b4db3/app.css",
+    "sha256": "b72b5546f7375115d1623a6a19c6a76ff2c2717b411b871276b247be1fc1810c",
+    "bytes": 41391
   }
 }
