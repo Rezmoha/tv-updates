@@ -1,17 +1,17 @@
 {
   "app": "30nama-tv",
-  "version": "0.4.2",
-  "build": "20261231-200902",
+  "version": "0.4.3",
+  "build": "20261231-203236",
   "minShell": 1,
-  "notes": "v0.4.2: remote OTA Letterboxd export fallback, strict star sorting, full-curve AI prompts & v3 cache",
+  "notes": "v0.4.3: direct-play 30nama search fix, trained 4-model neural & taste-twin ensemble, v4 cache",
   "js": {
-    "path": "bundles/0.4.2-21cf0bc2/app.js",
-    "sha256": "21cf0bc29015d917d66f2b8feddff71f9ce36234f3b2002eecef7d3ee0787a95",
-    "bytes": 517991
+    "path": "bundles/0.4.3-c35d77d3/app.js",
+    "sha256": "c35d77d309d9b441831fb50c3e4ced87e6ff4ce00e8afbe34235fe14cd9b958f",
+    "bytes": 525644
   },
   "css": {
-    "path": "bundles/0.4.2-21cf0bc2/app.css",
-    "sha256": "babaf4d3ab39970ab80ae51d87836ccadf7b6bf9b217d822e11b814e495a3e94",
-    "bytes": 31276
+    "path": "bundles/0.4.3-c35d77d3/app.css",
+    "sha256": "f730bb5a6611f0ac840e8905096102a42664d446e1caec069d967c54e33c71ef",
+    "bytes": 31590
   }
 }
