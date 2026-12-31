@@ -1,16 +1,16 @@
 {
   "app": "downloadrooz-tv",
-  "version": "0.1.6",
-  "build": "20261230-001751",
+  "version": "0.1.7",
+  "build": "20261231-160445",
   "minShell": 1,
-  "notes": "Local-first My List with tombstones and verified background sync (v0.1.6)",
+  "notes": "Fix Tizen 4.0 active-GOP back-buffer eviction stall and hole-nudge rewind (v0.1.7)",
   "js": {
-    "path": "bundles/0.1.6-043ba200/app.js",
-    "sha256": "043ba20046cdf38f7761d904d25f7ad4eb35e482cdc7f96782d5e3bcefd4bedc",
-    "bytes": 365903
+    "path": "bundles/0.1.7-e52deefc/app.js",
+    "sha256": "e52deefcc53e1bc5cd0730f0f5489a29e7517b7fe66395026c94b354f377c8f5",
+    "bytes": 367438
   },
   "css": {
-    "path": "bundles/0.1.6-043ba200/app.css",
+    "path": "bundles/0.1.7-e52deefc/app.css",
     "sha256": "560dc95494be2b2206985ca0b0cdb2e65d2d2e46d801bbb3f5d132fdae00f29e",
     "bytes": 37237
   }
