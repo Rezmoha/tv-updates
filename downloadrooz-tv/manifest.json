@@ -1,17 +1,17 @@
 {
   "app": "downloadrooz-tv",
-  "version": "0.2.3",
-  "build": "20261231-203207",
+  "version": "0.2.4",
+  "build": "20261231-205053",
   "minShell": 1,
-  "notes": "v0.2.3: Trained Neural Ensemble taste model, live feedback re-ranking, neural/twin badges & v4 cache",
+  "notes": "v0.2.4: fix series focus trap, add decade categories and 36-pick lists",
   "js": {
-    "path": "bundles/0.2.3-851da106/app.js",
-    "sha256": "851da10686c9e570b8f5885cdc5af13936b04750b80ce598e82a701b8d3e9c0d",
-    "bytes": 455301
+    "path": "bundles/0.2.4-fb63d6f3/app.js",
+    "sha256": "fb63d6f36bbc4b16c11eb6bc0ad82caf69ed16f5bf08783930ba60b4f375cc07",
+    "bytes": 458275
   },
   "css": {
-    "path": "bundles/0.2.3-851da106/app.css",
-    "sha256": "04cc1c40b56a1727deee722711fe832b8b7ce13400bc7dcf95b1b74205c914dd",
-    "bytes": 43049
+    "path": "bundles/0.2.4-fb63d6f3/app.css",
+    "sha256": "41c7698f53672036b60f51df297905ea9f02fc56c7ad9e7a6358eafdc73e9935",
+    "bytes": 43518
   }
 }
