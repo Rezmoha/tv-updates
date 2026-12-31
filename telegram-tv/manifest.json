@@ -1,17 +1,17 @@
 {
   "app": "telegram-tv",
-  "version": "0.1.2",
-  "build": "20261231-174318",
+  "version": "0.2.0",
+  "build": "20261231-191415",
   "minShell": 1,
-  "notes": "Harden Tizen 4.0 HLS/MSE buffer limits, GOP-safe eviction, hole jumping, and self-pause recovery (v0",
+  "notes": "Add v0.2.0: AI Persian subs, dual subs, Blue replay, speed, Movie Library, Saved shortcut, silent OT",
   "js": {
-    "path": "bundles/0.1.2-18ba40fe/app.js",
-    "sha256": "18ba40fedf7ce8b325ccc41d3299e0afa5ddb6c2e39074ba53364b262e33f215",
-    "bytes": 1327226
+    "path": "bundles/0.2.0-8f987b4e/app.js",
+    "sha256": "8f987b4e6f94f86cac9c2386e73096ca5d55b62a7bf3ea541622c918f2c7e06b",
+    "bytes": 1412522
   },
   "css": {
-    "path": "bundles/0.1.2-18ba40fe/app.css",
-    "sha256": "54b14546b9d172e2df293fa2e32b1b2a8baaea442c7a9a6793093a6478d3c033",
-    "bytes": 15755
+    "path": "bundles/0.2.0-8f987b4e/app.css",
+    "sha256": "86d7aeb6687eb548c4b32a1f20b0f2819e50ffcdd33e5c5346bb06cda65e9b45",
+    "bytes": 19329
   }
 }
