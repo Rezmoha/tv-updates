@@ -1,17 +1,17 @@
 {
   "app": "30nama-tv",
-  "version": "0.3.6",
-  "build": "20261231-160447",
+  "version": "0.4.0",
+  "build": "20261231-191412",
   "minShell": 1,
-  "notes": "Fix Tizen 4.0 active-GOP back-buffer eviction stall and hole-nudge rewind (v0.3.6)",
+  "notes": "v0.4.0: Letterboxd Taste Engine, TMDB v3/v4 XHR, pro subtitle sync, dual subs, replay flash, speed, ",
   "js": {
-    "path": "bundles/0.3.6-57e1da1e/app.js",
-    "sha256": "57e1da1e5b2dcace1eb0872ed47a21a2d58099648f0da27ed26aa7d240d62142",
-    "bytes": 443598
+    "path": "bundles/0.4.0-c9f06497/app.js",
+    "sha256": "c9f06497f0dc6e3de56331b5113f6cb6cca59c95b8a254af03392d772d415a2e",
+    "bytes": 492575
   },
   "css": {
-    "path": "bundles/0.3.6-57e1da1e/app.css",
-    "sha256": "1d81aa4923ae8642a3d66a78761a174841bf60d97f2cac0aa6c1b7a8bb243deb",
-    "bytes": 25949
+    "path": "bundles/0.4.0-c9f06497/app.css",
+    "sha256": "d4c835d125b326b2e5d66bfca77e4020431c7f21810af7c2b6a6286a69d757a7",
+    "bytes": 29611
   }
 }
