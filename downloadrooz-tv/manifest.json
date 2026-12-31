@@ -1,17 +1,17 @@
 {
   "app": "downloadrooz-tv",
-  "version": "0.2.2",
-  "build": "20261231-200856",
+  "version": "0.2.3",
+  "build": "20261231-203207",
   "minShell": 1,
-  "notes": "v0.2.2: Letterboxd OTA mirror fallback, full 50/25/25 AI prompts, rating sort fix, watchlist merge &",
+  "notes": "v0.2.3: Trained Neural Ensemble taste model, live feedback re-ranking, neural/twin badges & v4 cache",
   "js": {
-    "path": "bundles/0.2.2-bdb2f8fa/app.js",
-    "sha256": "bdb2f8fa521135b12489ab9fd2b0facf786a404ab1c557198d320b8ec3bb8549",
-    "bytes": 448328
+    "path": "bundles/0.2.3-851da106/app.js",
+    "sha256": "851da10686c9e570b8f5885cdc5af13936b04750b80ce598e82a701b8d3e9c0d",
+    "bytes": 455301
   },
   "css": {
-    "path": "bundles/0.2.2-bdb2f8fa/app.css",
-    "sha256": "99178fce20d16370d1305b508733ae6e5dacde0f17e2284b57c1c3deff073f45",
-    "bytes": 42589
+    "path": "bundles/0.2.3-851da106/app.css",
+    "sha256": "04cc1c40b56a1727deee722711fe832b8b7ce13400bc7dcf95b1b74205c914dd",
+    "bytes": 43049
   }
 }
