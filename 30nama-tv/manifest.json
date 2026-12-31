@@ -1,17 +1,17 @@
 {
   "app": "30nama-tv",
-  "version": "0.4.0",
-  "build": "20261231-191412",
+  "version": "0.4.1",
+  "build": "20261231-194054",
   "minShell": 1,
-  "notes": "v0.4.0: Letterboxd Taste Engine, TMDB v3/v4 XHR, pro subtitle sync, dual subs, replay flash, speed, ",
+  "notes": "v0.4.1: Deep Cinephile Engine v2, live 30nama fusion, MyList Letterboxd tab & export importer",
   "js": {
-    "path": "bundles/0.4.0-c9f06497/app.js",
-    "sha256": "c9f06497f0dc6e3de56331b5113f6cb6cca59c95b8a254af03392d772d415a2e",
-    "bytes": 492575
+    "path": "bundles/0.4.1-2f91daa8/app.js",
+    "sha256": "2f91daa895ec43fc8c2291a1e18ab348adf2fce6820e56b42bbeb2b0cb1a1166",
+    "bytes": 515858
   },
   "css": {
-    "path": "bundles/0.4.0-c9f06497/app.css",
-    "sha256": "d4c835d125b326b2e5d66bfca77e4020431c7f21810af7c2b6a6286a69d757a7",
-    "bytes": 29611
+    "path": "bundles/0.4.1-2f91daa8/app.css",
+    "sha256": "babaf4d3ab39970ab80ae51d87836ccadf7b6bf9b217d822e11b814e495a3e94",
+    "bytes": 31276
   }
 }
