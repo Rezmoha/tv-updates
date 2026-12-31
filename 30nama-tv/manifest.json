@@ -1,16 +1,16 @@
 {
   "app": "30nama-tv",
-  "version": "0.4.5",
-  "build": "20261231-214518",
+  "version": "0.4.6",
+  "build": "20261231-231924",
   "minShell": 1,
-  "notes": "v0.4.5: bump Letterboxd neural model/DNA/picks cache keys to v3/v5/v6",
+  "notes": "v0.4.6: IMDb ID primary search, early-abort, shared Home/ForYou query & remove DNA box",
   "js": {
-    "path": "bundles/0.4.5-0d8eef16/app.js",
-    "sha256": "0d8eef1637c0e5e859b4c965ff7696d624f5cc8b9f44564520287e9450d61b34",
-    "bytes": 531287
+    "path": "bundles/0.4.6-9304bebe/app.js",
+    "sha256": "9304bebe7123a82996d7beb27a1acbc36fda36952292af4ae480a583bcfcc596",
+    "bytes": 531924
   },
   "css": {
-    "path": "bundles/0.4.5-0d8eef16/app.css",
+    "path": "bundles/0.4.6-9304bebe/app.css",
     "sha256": "0dd60cf174487c78d72b520c2a1dda010141b279bbc94bf4cc2a5ac47ca677f7",
     "bytes": 32453
   }
