@@ -1,17 +1,17 @@
 {
   "app": "downloadrooz-tv",
-  "version": "0.2.4",
-  "build": "20261231-205053",
+  "version": "0.2.5",
+  "build": "20261231-214703",
   "minShell": 1,
-  "notes": "v0.2.4: fix series focus trap, add decade categories and 36-pick lists",
+  "notes": "v0.2.5: composable AND multi-filter engine, card metadata parsing, neural model v3 cache",
   "js": {
-    "path": "bundles/0.2.4-fb63d6f3/app.js",
-    "sha256": "fb63d6f36bbc4b16c11eb6bc0ad82caf69ed16f5bf08783930ba60b4f375cc07",
-    "bytes": 458275
+    "path": "bundles/0.2.5-a28341a0/app.js",
+    "sha256": "a28341a0e52e04f046c6ac8ff56dfa63589d859c48f9a5f0510491814b2a67d1",
+    "bytes": 467351
   },
   "css": {
-    "path": "bundles/0.2.4-fb63d6f3/app.css",
-    "sha256": "41c7698f53672036b60f51df297905ea9f02fc56c7ad9e7a6358eafdc73e9935",
-    "bytes": 43518
+    "path": "bundles/0.2.5-a28341a0/app.css",
+    "sha256": "16649fee88681214cf66d1a283ab7a37d0e177998d095deecba9e76d27f1b5eb",
+    "bytes": 44564
   }
 }
