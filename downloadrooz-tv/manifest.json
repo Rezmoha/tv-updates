@@ -1,17 +1,17 @@
 {
   "app": "downloadrooz-tv",
-  "version": "0.2.0",
-  "build": "20261231-191400",
+  "version": "0.2.1",
+  "build": "20261231-194043",
   "minShell": 1,
-  "notes": "v0.2.0: TMDB Bearer auth & cast, Letterboxd Taste Engine, live subtitle panel/dual subs/replay/speed",
+  "notes": "v0.2.1: Deep Cinephile Engine v2, My List Letterboxd Watchlist tab, export importer",
   "js": {
-    "path": "bundles/0.2.0-630b4db3/app.js",
-    "sha256": "630b4db3a0dcf0a66877283eb1368a9bbc51499a9ee9429042846c81104976d3",
-    "bytes": 425852
+    "path": "bundles/0.2.1-80196e99/app.js",
+    "sha256": "80196e99af1797df6fed64741902325f6503af48db4a6d913dbde47735a86681",
+    "bytes": 447353
   },
   "css": {
-    "path": "bundles/0.2.0-630b4db3/app.css",
-    "sha256": "b72b5546f7375115d1623a6a19c6a76ff2c2717b411b871276b247be1fc1810c",
-    "bytes": 41391
+    "path": "bundles/0.2.1-80196e99/app.css",
+    "sha256": "99178fce20d16370d1305b508733ae6e5dacde0f17e2284b57c1c3deff073f45",
+    "bytes": 42589
   }
 }
