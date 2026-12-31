@@ -1,16 +1,16 @@
 {
   "app": "downloadrooz-tv",
-  "version": "0.2.5",
-  "build": "20261231-214703",
+  "version": "0.2.6",
+  "build": "20261231-231926",
   "minShell": 1,
-  "notes": "v0.2.5: composable AND multi-filter engine, card metadata parsing, neural model v3 cache",
+  "notes": "v0.2.6: Remove Taste DNA card from For You screen",
   "js": {
-    "path": "bundles/0.2.5-a28341a0/app.js",
-    "sha256": "a28341a0e52e04f046c6ac8ff56dfa63589d859c48f9a5f0510491814b2a67d1",
-    "bytes": 467351
+    "path": "bundles/0.2.6-a55f312e/app.js",
+    "sha256": "a55f312ef1f958119059a7cbbe01f075ebb36111463343a55e0bbbb5282ca8e9",
+    "bytes": 465280
   },
   "css": {
-    "path": "bundles/0.2.5-a28341a0/app.css",
+    "path": "bundles/0.2.6-a55f312e/app.css",
     "sha256": "16649fee88681214cf66d1a283ab7a37d0e177998d095deecba9e76d27f1b5eb",
     "bytes": 44564
   }
