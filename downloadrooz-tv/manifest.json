@@ -1,16 +1,16 @@
 {
   "app": "downloadrooz-tv",
-  "version": "0.2.1",
-  "build": "20261231-194043",
+  "version": "0.2.2",
+  "build": "20261231-200856",
   "minShell": 1,
-  "notes": "v0.2.1: Deep Cinephile Engine v2, My List Letterboxd Watchlist tab, export importer",
+  "notes": "v0.2.2: Letterboxd OTA mirror fallback, full 50/25/25 AI prompts, rating sort fix, watchlist merge &",
   "js": {
-    "path": "bundles/0.2.1-80196e99/app.js",
-    "sha256": "80196e99af1797df6fed64741902325f6503af48db4a6d913dbde47735a86681",
-    "bytes": 447353
+    "path": "bundles/0.2.2-bdb2f8fa/app.js",
+    "sha256": "bdb2f8fa521135b12489ab9fd2b0facf786a404ab1c557198d320b8ec3bb8549",
+    "bytes": 448328
   },
   "css": {
-    "path": "bundles/0.2.1-80196e99/app.css",
+    "path": "bundles/0.2.2-bdb2f8fa/app.css",
     "sha256": "99178fce20d16370d1305b508733ae6e5dacde0f17e2284b57c1c3deff073f45",
     "bytes": 42589
   }
