@@ -1,16 +1,16 @@
 {
   "app": "30nama-tv",
-  "version": "0.4.6",
-  "build": "20261231-231924",
+  "version": "0.4.7",
+  "build": "20270101-002349",
   "minShell": 1,
-  "notes": "v0.4.6: IMDb ID primary search, early-abort, shared Home/ForYou query & remove DNA box",
+  "notes": "v0.4.7: progressive streaming For You, faster IMDb matching & v4 neural model",
   "js": {
-    "path": "bundles/0.4.6-9304bebe/app.js",
-    "sha256": "9304bebe7123a82996d7beb27a1acbc36fda36952292af4ae480a583bcfcc596",
-    "bytes": 531924
+    "path": "bundles/0.4.7-8be19cef/app.js",
+    "sha256": "8be19cefc504cbcd651b9d33ae4190ae94cdd26d913a04a8c001853f41d64ca0",
+    "bytes": 532299
   },
   "css": {
-    "path": "bundles/0.4.6-9304bebe/app.css",
+    "path": "bundles/0.4.7-8be19cef/app.css",
     "sha256": "0dd60cf174487c78d72b520c2a1dda010141b279bbc94bf4cc2a5ac47ca677f7",
     "bytes": 32453
   }
