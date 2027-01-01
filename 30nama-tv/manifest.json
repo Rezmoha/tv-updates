@@ -1,17 +1,17 @@
 {
   "app": "30nama-tv",
-  "version": "0.4.8",
-  "build": "20270101-063832",
+  "version": "0.4.9",
+  "build": "20270101-070957",
   "minShell": 1,
-  "notes": "v0.4.8: v5 neural model support, deterministic concurrent rank order, live love feedback, director c",
+  "notes": "v0.4.9: Add live personal movie rating & 5-tier quality predictor on TitleScreen",
   "js": {
-    "path": "bundles/0.4.8-bf793b45/app.js",
-    "sha256": "bf793b4569495d1b567dd3caa55a50f09d59a165654b956bfce39f410a9e8d11",
-    "bytes": 533703
+    "path": "bundles/0.4.9-ed2fd6ab/app.js",
+    "sha256": "ed2fd6ab0793cd7fd96103e9eda78411c8cb603d05badf0425e1470db1aa567c",
+    "bytes": 549940
   },
   "css": {
-    "path": "bundles/0.4.8-bf793b45/app.css",
-    "sha256": "0dd60cf174487c78d72b520c2a1dda010141b279bbc94bf4cc2a5ac47ca677f7",
-    "bytes": 32453
+    "path": "bundles/0.4.9-ed2fd6ab/app.css",
+    "sha256": "9e4167a1daf01d8ffb84cc23acd97af25cd16385198457dfe856dbf023809269",
+    "bytes": 33452
   }
 }
