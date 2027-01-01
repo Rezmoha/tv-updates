@@ -1,16 +1,16 @@
 {
   "app": "30nama-tv",
-  "version": "0.4.7",
-  "build": "20270101-002349",
+  "version": "0.4.8",
+  "build": "20270101-063832",
   "minShell": 1,
-  "notes": "v0.4.7: progressive streaming For You, faster IMDb matching & v4 neural model",
+  "notes": "v0.4.8: v5 neural model support, deterministic concurrent rank order, live love feedback, director c",
   "js": {
-    "path": "bundles/0.4.7-8be19cef/app.js",
-    "sha256": "8be19cefc504cbcd651b9d33ae4190ae94cdd26d913a04a8c001853f41d64ca0",
-    "bytes": 532299
+    "path": "bundles/0.4.8-bf793b45/app.js",
+    "sha256": "bf793b4569495d1b567dd3caa55a50f09d59a165654b956bfce39f410a9e8d11",
+    "bytes": 533703
   },
   "css": {
-    "path": "bundles/0.4.7-8be19cef/app.css",
+    "path": "bundles/0.4.8-bf793b45/app.css",
     "sha256": "0dd60cf174487c78d72b520c2a1dda010141b279bbc94bf4cc2a5ac47ca677f7",
     "bytes": 32453
   }
