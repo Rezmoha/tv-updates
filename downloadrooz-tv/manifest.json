@@ -1,17 +1,17 @@
 {
   "app": "downloadrooz-tv",
-  "version": "0.2.8",
-  "build": "20270101-063830",
+  "version": "0.2.9",
+  "build": "20270101-070955",
   "minShell": 1,
-  "notes": "v0.2.8: v5 neural model support, preserve curated multi-era rank order, director cap, live love feed",
+  "notes": "v0.2.9: Add live personal movie rating & 5-tier quality predictor on TitleScreen",
   "js": {
-    "path": "bundles/0.2.8-013fef87/app.js",
-    "sha256": "013fef8725b6067a499dd4f2ac4f6b0899c925cd14a57a8cb7d69e2e11d9e7c8",
-    "bytes": 466939
+    "path": "bundles/0.2.9-52437eae/app.js",
+    "sha256": "52437eaeb7631d08d61811b84c524609178d236baaa26baeccae6e96f4ba587d",
+    "bytes": 481961
   },
   "css": {
-    "path": "bundles/0.2.8-013fef87/app.css",
-    "sha256": "16649fee88681214cf66d1a283ab7a37d0e177998d095deecba9e76d27f1b5eb",
-    "bytes": 44564
+    "path": "bundles/0.2.9-52437eae/app.css",
+    "sha256": "4aefa3f1833aba6e75c105b6cd8e65b93b31538c2730743d5fd203e31381ce5e",
+    "bytes": 45563
   }
 }
