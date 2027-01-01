@@ -1,16 +1,16 @@
 {
   "app": "downloadrooz-tv",
-  "version": "0.2.6",
-  "build": "20261231-231926",
+  "version": "0.2.7",
+  "build": "20270101-002355",
   "minShell": 1,
-  "notes": "v0.2.6: Remove Taste DNA card from For You screen",
+  "notes": "v0.2.7: pull clean v4 neural model (no Indian cinema / IMDb stubs)",
   "js": {
-    "path": "bundles/0.2.6-a55f312e/app.js",
-    "sha256": "a55f312ef1f958119059a7cbbe01f075ebb36111463343a55e0bbbb5282ca8e9",
+    "path": "bundles/0.2.7-4ad774f5/app.js",
+    "sha256": "4ad774f563f89df7a6d51e7a88534d66a72e92901768f18ef2157823dbc345ac",
     "bytes": 465280
   },
   "css": {
-    "path": "bundles/0.2.6-a55f312e/app.css",
+    "path": "bundles/0.2.7-4ad774f5/app.css",
     "sha256": "16649fee88681214cf66d1a283ab7a37d0e177998d095deecba9e76d27f1b5eb",
     "bytes": 44564
   }
