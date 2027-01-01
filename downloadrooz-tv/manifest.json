@@ -1,16 +1,16 @@
 {
   "app": "downloadrooz-tv",
-  "version": "0.2.7",
-  "build": "20270101-002355",
+  "version": "0.2.8",
+  "build": "20270101-063830",
   "minShell": 1,
-  "notes": "v0.2.7: pull clean v4 neural model (no Indian cinema / IMDb stubs)",
+  "notes": "v0.2.8: v5 neural model support, preserve curated multi-era rank order, director cap, live love feed",
   "js": {
-    "path": "bundles/0.2.7-4ad774f5/app.js",
-    "sha256": "4ad774f563f89df7a6d51e7a88534d66a72e92901768f18ef2157823dbc345ac",
-    "bytes": 465280
+    "path": "bundles/0.2.8-013fef87/app.js",
+    "sha256": "013fef8725b6067a499dd4f2ac4f6b0899c925cd14a57a8cb7d69e2e11d9e7c8",
+    "bytes": 466939
   },
   "css": {
-    "path": "bundles/0.2.7-4ad774f5/app.css",
+    "path": "bundles/0.2.8-013fef87/app.css",
     "sha256": "16649fee88681214cf66d1a283ab7a37d0e177998d095deecba9e76d27f1b5eb",
     "bytes": 44564
   }
