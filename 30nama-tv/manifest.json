@@ -1,16 +1,16 @@
 {
   "app": "30nama-tv",
   "version": "0.4.11",
-  "build": "20270101-103827",
+  "build": "20270101-140641",
   "minShell": 1,
-  "notes": "v7 neural + missing-aware golden circle recommender & v3 live predictor",
+  "notes": "v0.4.11: v7 recommender & v3 live predictor parity (intlAcclaim + cache bust)",
   "js": {
-    "path": "bundles/0.4.11-4f208dfc/app.js",
-    "sha256": "4f208dfc425bf0df62fa41400decc534993744a2ccbfe6c82cbe1e013ed16485",
+    "path": "bundles/0.4.11-ed04d046/app.js",
+    "sha256": "ed04d046c052f0b0538f3b273d6fc481e3f53307d146eb7c7f29155e0010e667",
     "bytes": 550385
   },
   "css": {
-    "path": "bundles/0.4.11-4f208dfc/app.css",
+    "path": "bundles/0.4.11-ed04d046/app.css",
     "sha256": "9e4167a1daf01d8ffb84cc23acd97af25cd16385198457dfe856dbf023809269",
     "bytes": 33452
   }
