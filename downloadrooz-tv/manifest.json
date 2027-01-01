@@ -1,16 +1,16 @@
 {
   "app": "downloadrooz-tv",
-  "version": "0.2.9",
-  "build": "20270101-070955",
+  "version": "0.2.10",
+  "build": "20270101-103825",
   "minShell": 1,
-  "notes": "v0.2.9: Add live personal movie rating & 5-tier quality predictor on TitleScreen",
+  "notes": "v0.2.10: Support v6 Letterboxd circle model & v2 live rating reasons, bust v5 cache",
   "js": {
-    "path": "bundles/0.2.9-52437eae/app.js",
-    "sha256": "52437eaeb7631d08d61811b84c524609178d236baaa26baeccae6e96f4ba587d",
-    "bytes": 481961
+    "path": "bundles/0.2.10-beafc080/app.js",
+    "sha256": "beafc0807446ac259d64f450b8f28b0da5dd626ca4ab83565d93bc516304a706",
+    "bytes": 482403
   },
   "css": {
-    "path": "bundles/0.2.9-52437eae/app.css",
+    "path": "bundles/0.2.10-beafc080/app.css",
     "sha256": "4aefa3f1833aba6e75c105b6cd8e65b93b31538c2730743d5fd203e31381ce5e",
     "bytes": 45563
   }
