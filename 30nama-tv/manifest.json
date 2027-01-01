@@ -1,16 +1,16 @@
 {
   "app": "30nama-tv",
-  "version": "0.4.10",
+  "version": "0.4.11",
   "build": "20270101-103827",
   "minShell": 1,
-  "notes": "v0.4.10: Support v6 Letterboxd circle model & v2 live rating reasons, bust v5 cache",
+  "notes": "v7 neural + missing-aware golden circle recommender & v3 live predictor",
   "js": {
-    "path": "bundles/0.4.10-d4844324/app.js",
-    "sha256": "d4844324c584b37e8918952d84e02eac68d5f09b9d6fe728f7ade156d8fe63fb",
-    "bytes": 550383
+    "path": "bundles/0.4.11-4f208dfc/app.js",
+    "sha256": "4f208dfc425bf0df62fa41400decc534993744a2ccbfe6c82cbe1e013ed16485",
+    "bytes": 550385
   },
   "css": {
-    "path": "bundles/0.4.10-d4844324/app.css",
+    "path": "bundles/0.4.11-4f208dfc/app.css",
     "sha256": "9e4167a1daf01d8ffb84cc23acd97af25cd16385198457dfe856dbf023809269",
     "bytes": 33452
   }

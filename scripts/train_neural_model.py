@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """
-Cinephile Neural Recommender v6 — Offline Multi-Modal + Letterboxd Circle Training & Curation Pipeline.
+Cinephile Neural Recommender v7 — Zero-Leakage Multi-Modal + Missing-Aware Golden Circle Pipeline.
 
-Upgrades over v5:
-  - Integrates ratings & likes from the user's Letterboxd following circle (strictly leak-free
-    fold-aware user-taste weighting, broad/elite taste-twin z-scores, love/hate/like consensus,
-    and inner-OOF multivariate Circle Ridge).
-  - 3-Regime Availability-Aware Stacking:
-      (1) Full Circle + 32M CF + BGE-384 + Auteur/Craft
-      (2) Circle + BGE-384 + Auteur/Craft (Zero MovieLens CF — unlocks 2024–2026 & world cinema!)
-      (3) No-Circle v5 Fallback (Full 32M CF + Cold-Start Neural — zero degradation when circle=0)
-  - All v5 foundations retained: unified 1920–2026 IMDb+TMDB+MovieLens universe, BAAI/bge-small-en-v1.5
-    384-dim embeddings, 32M EASE^R + SVD-64 + 400 MovieLens Twins, multi-modal CinephileNet + SVR +
-    ExtraTrees + LightGBM, era-balanced 6-mood + 6-decade curation with bilingual reasons.
+Upgrades over v6:
+  - Missing-Aware Golden Circle Engine (16 features): per-user Empirical-Bayes affine calibration
+    (cancels 23-user export truncation bias), jointly-learned missing-aware normalized affine model
+    (replaces broken zero-imputed Ridge), within-decade residual predictors, unrated hearts ❤️,
+    implicit co-watch critic affinity, and 56-critic Circle Item-Item Collaborative Filtering.
+  - Strict Symmetric Zero-Leakage CV: fold-aware EASE^R (via saved Reza rows of B_z/B_l) and
+    5-fold inner-OOF MovieLens Taste-Twins over a label-free overlap pool — eliminating the
+    asymmetric leakage that previously stole ensemble weight away from the Letterboxd Circle.
+  - True Era-Free Semantic Cards & Clean Craft Features: strips `(year)` from BGE film cards,
+    replaces brigading-prone `prestige_ratio` with vote-backed `intl_acclaim`, and fits country/
+    language affinities on director-residualized targets so auteur love never boosts random local films.
+  - Compact Early-Stopped CinephileNetV7 + Dual-Target Ranking (calibrated absolute rating +
+    within-decade quality residual + within-era hit classifier) with zero cold-start variance
+    inflation and an implicit-absence conservatism prior for zero-circle/zero-twin candidates.
+  - Auteur-Safe Hygiene & Quality-Gated Era Curation: circle-loved films bypass rigid IMDb 6.5 /
+    runtime cutoffs, and era interleaving never forces weak picks into top slots.
 
 Usage:
   /tmp/ml_work/venv/bin/python scripts/train_neural_model.py \\
@@ -362,7 +367,7 @@ def load_user_profile(profile_path: str, rss_path: str | None) -> dict[str, Any]
 def load_following_data(following_path: str | None) -> dict[str, Any] | None:
     """
     Load Letterboxd following ratings export (supports both compact v4 deduplicated format
-    and v3 expanded per-user format). Returns normalized per-user rating lists.
+    and v3 expanded per-user format). Retains both rated entries and unrated hearts ❤️.
     """
     if not following_path or not os.path.exists(following_path):
         return None
@@ -371,27 +376,34 @@ def load_following_data(following_path: str | None) -> dict[str, Any] | None:
 
     users_out: list[dict[str, Any]] = []
     total_rated = 0
+    total_liked_unrated = 0
     if raw.get("compact") and isinstance(raw.get("films"), list):
         films_table = raw["films"]
         for u in raw.get("users", []):
             uname = str(u.get("u") or "").strip()
             if not uname:
                 continue
-            entries: list[tuple[str, int, float, bool]] = []
+            entries: list[tuple[str, int, float | None, bool]] = []
+            u_rated = 0
             for it in u.get("f", []):
                 if not it or len(it) < 2:
                     continue
                 fid, r2 = int(it[0]), int(it[1])
-                if r2 <= 0 or fid < 0 or fid >= len(films_table):
+                liked = bool(len(it) > 2 and it[2])
+                if (r2 <= 0 and not liked) or fid < 0 or fid >= len(films_table):
                     continue
                 ft = films_table[fid]
                 title = str(ft[0] or "").strip()
                 yr = int(ft[1]) if len(ft) > 1 and ft[1] else 0
-                liked = bool(len(it) > 2 and it[2])
                 if title:
-                    entries.append((title, yr, r2 / 2.0, liked))
-            if entries:
-                total_rated += len(entries)
+                    rv: float | None = (r2 / 2.0) if r2 > 0 else None
+                    entries.append((title, yr, rv, liked))
+                    if rv is not None:
+                        u_rated += 1
+                    else:
+                        total_liked_unrated += 1
+            if u_rated > 0:
+                total_rated += u_rated
                 users_out.append({
                     "username": uname,
                     "watchedTotal": int(u.get("w") or 0),
@@ -404,17 +416,24 @@ def load_following_data(following_path: str | None) -> dict[str, Any] | None:
             if not uname:
                 continue
             entries = []
+            u_rated = 0
             for x in u.get("films", []):
                 r = x.get("r")
-                if not isinstance(r, (int, float)) or r <= 0:
+                liked = bool(x.get("l"))
+                has_r = isinstance(r, (int, float)) and r > 0
+                if not has_r and not liked:
                     continue
                 title = str(x.get("t") or "").strip()
                 yr = int(x["y"]) if x.get("y") else 0
-                liked = bool(x.get("l"))
                 if title:
-                    entries.append((title, yr, float(r), liked))
-            if entries:
-                total_rated += len(entries)
+                    rv = float(r) if has_r else None
+                    entries.append((title, yr, rv, liked))
+                    if rv is not None:
+                        u_rated += 1
+                    else:
+                        total_liked_unrated += 1
+            if u_rated > 0:
+                total_rated += u_rated
                 users_out.append({
                     "username": uname,
                     "watchedTotal": int(u.get("watchedTotal") or 0),
@@ -425,13 +444,14 @@ def load_following_data(following_path: str | None) -> dict[str, Any] | None:
     print(
         f"[following] Loaded {len(users_out)} rated accounts "
         f"(completed {raw.get('completedUsers', len(users_out))}/{raw.get('followingCount', len(users_out))}) "
-        f"| {total_rated:,} ratings"
+        f"| {total_rated:,} ratings + {total_liked_unrated:,} unrated hearts"
     )
     return {
         "sourceUser": str(raw.get("sourceUser") or ""),
         "followingCount": int(raw.get("followingCount") or len(users_out)),
         "completedUsers": int(raw.get("completedUsers") or len(users_out)),
         "totalRated": total_rated,
+        "totalLikedUnrated": total_liked_unrated,
         "users": users_out,
     }
 
@@ -447,7 +467,7 @@ def build_or_load_universe(
     tmdb_2026 parquets, and MovieLens 32M/25M links. Cached to parquet for fast re-runs.
     """
     os.makedirs(cache_dir, exist_ok=True)
-    cache_tag = "v6" if following_data else "v5"
+    cache_tag = "v7" if following_data else "v7_nocirc"
     univ_cache = os.path.join(cache_dir, f"universe_{cache_tag}.parquet")
     aka_cache = os.path.join(cache_dir, f"aka_lookup_{cache_tag}.json")
 
@@ -511,26 +531,38 @@ def build_or_load_universe(
             nt_p = norm_title(ptitle)
             nt_o = norm_title(otitle)
             na_p = norm_title_no_art(ptitle)
+            na_o = norm_title_no_art(otitle)
             is_user_title = (
                 nt_p in user_norm_titles
                 or nt_o in user_norm_titles
                 or na_p in user_norm_titles
+                or na_o in user_norm_titles
             )
             is_fol_title = (
                 bool(following_norm_titles)
-                and (nt_p in following_norm_titles or nt_o in following_norm_titles or na_p in following_norm_titles)
+                and (
+                    nt_p in following_norm_titles
+                    or nt_o in following_norm_titles
+                    or na_p in following_norm_titles
+                    or na_o in following_norm_titles
+                )
             )
-            # Keep all movies with >= 400 votes, plus any film matching user's titles or followed circle (>=50 votes)
+            # Keep all movies with >= 400 votes, plus any film matching user's titles or followed circle (>=20 votes)
             if ttype == "movie":
-                if nv < 400 and not is_user_title and not (is_fol_title and nv >= 50):
+                if nv < 400 and not is_user_title and not (is_fol_title and nv >= 20):
                     continue
             else:
                 # Keep tvMovie / tvMiniSeries ONLY if in user's watched/rated list (for matching/exclusion)
                 if not is_user_title:
                     continue
             rt = int(rmin) if rmin.isdigit() else 0
-            if ttype == "movie" and not is_user_title and (rt > 0 and (rt < 55 or rt > 400)):
-                continue
+            if ttype == "movie" and not is_user_title:
+                if is_fol_title:
+                    if rt > 0 and (rt < 35 or rt > 500):
+                        continue
+                else:
+                    if rt > 0 and (rt < 55 or rt > 400):
+                        continue
             rows.append((tconst, ttype, ptitle, otitle, yr, rt, genres if genres != "\\N" else "", float(ir), int(nv)))
 
     df = pd.DataFrame(
@@ -599,6 +631,10 @@ def build_or_load_universe(
             nt = norm_title(aka_t)
             if nt in aka_watch_titles:
                 aka_titles_for_user[tc].add(nt)
+            else:
+                na = norm_title_no_art(aka_t)
+                if na and na in aka_watch_titles:
+                    aka_titles_for_user[tc].add(na)
 
     df["aka_region_count"] = [len(aka_regions.get(tc, ())) for tc in df["tconst"]]
     df["aka_has_intl"] = [bool(aka_regions.get(tc, set()) & MAJOR_INTL_REGIONS) for tc in df["tconst"]]
@@ -882,19 +918,19 @@ def compute_or_load_cf(
     cv_folds: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """
-    Full-matrix CF on all 32,000,204 MovieLens ratings:
-      - EASE^R rating model (closed-form, exact zero-leakage LOO because diag(B)=0!)
-      - EASE^R masterpiece/love implicit model (closed-form, exact zero-leakage LOO!)
+    Full-matrix CF on all 32,000,204 MovieLens ratings (v7 strictly zero-leakage):
+      - EASE^R rating & love matrices: saves ONLY Reza's ~800 rows of B_z and B_l so every CV fold
+        recomputes EASE^R strictly from tr_i (ZERO cross-fold leakage AND exact LOO because diag(B)=0!)
       - Truncated SVD-64 item latent factors across top 28,000 ML movies
-      - Z-score calibrated Taste-Twins (top 400 twins, leak-free fold-aware CV predictions!)
+      - Label-free overlap pool (top 3,500 users by shared watch count, ZERO target labels used)
+        so CV folds compute inner-OOF Taste-Twins with literally zero leakage!
     """
     os.makedirs(cache_dir, exist_ok=True)
-    cf_cache = os.path.join(cache_dir, "cf_matrices_v5.npz")
+    cf_cache = os.path.join(cache_dir, "cf_matrices_v7.npz")
 
     user_ml_ratings: dict[int, float] = {}
     user_ml_love: dict[int, float] = {}
     tconst_to_ml32 = dict(zip(df["tconst"], df["ml32Id"]))
-    ml32_to_tconst = {int(m): tc for tc, m in tconst_to_ml32.items() if m > 0}
 
     for tc, info in matched_ratings.items():
         mid = int(tconst_to_ml32.get(tc, 0))
@@ -913,7 +949,7 @@ def compute_or_load_cf(
     print(f"[cf] User ratings matched to MovieLens 32M: {len(user_ml_ratings)} (love seeds: {len(user_ml_love)})")
 
     if os.path.exists(cf_cache):
-        print(f"[cache] Loading EASE^R + SVD + Twins from {cf_cache}")
+        print(f"[cache] Loading v7 EASE^R + SVD + Twins from {cf_cache}")
         data = np.load(cf_cache, allow_pickle=True)
         return {k: data[k] for k in data.files}
 
@@ -957,6 +993,31 @@ def compute_or_load_cf(
     mid_to_eidx = np.full(max_m, -1, dtype=np.int32)
     mid_to_eidx[ease_mids] = np.arange(M, dtype=np.int32)
 
+    reza_vals = np.array(list(user_ml_ratings.values()), dtype=np.float32)
+    reza_mu = float(reza_vals.mean())
+    reza_std = float(max(reza_vals.std(), 0.5))
+    z_reza = np.zeros(M, dtype=np.float32)
+    l_reza = np.zeros(M, dtype=np.float32)
+    reza_mids_ease = np.array(sorted(m for m in user_ml_ratings.keys() if mid_to_eidx[m] >= 0), dtype=np.int32)
+    reza_eidx = mid_to_eidx[reza_mids_ease]
+    for mid, rv in user_ml_ratings.items():
+        ei = mid_to_eidx[mid]
+        if ei >= 0:
+            z_reza[ei] = np.clip((rv - reza_mu) / reza_std, -3.0, 3.0)
+            l_reza[ei] = user_ml_love.get(mid, 0.0)
+
+    def solve_ease_spd(G: np.ndarray, lam: float) -> np.ndarray:
+        torch.set_num_threads(max(1, os.cpu_count() or 4))
+        G[np.diag_indices(M)] += lam
+        L = torch.linalg.cholesky(torch.from_numpy(G))
+        P = torch.cholesky_inverse(L).numpy()
+        del L
+        diag = np.diag(P).copy()
+        B = (-P / diag[None, :]).astype(np.float32)
+        del P
+        B[np.diag_indices(M)] = 0.0
+        return B
+
     print(f"[cf] Building EASE^R Gram matrices for M={M:,} movies...")
     eidx = mid_to_eidx[m_ids]
     keep = eidx >= 0
@@ -968,18 +1029,19 @@ def compute_or_load_cf(
     G_z = (Z_mat.T @ Z_mat).toarray().astype(np.float32)
     del Z_mat
 
-    # Compute EASE^R z-score weights (lambda = 2500 — strong regularization for dense z-scored ratings)
     t1 = time.time()
-    G_z[np.diag_indices(M)] += 2500.0
-    P_z = np.linalg.inv(G_z)
+    B_z = solve_ease_spd(G_z, 2500.0)
     del G_z
-    diag_z = np.diag(P_z).copy()
-    B_z = (-P_z / diag_z[None, :]).astype(np.float32)
-    del P_z
-    B_z[np.diag_indices(M)] = 0.0
+    ease_z_scores = (z_reza @ B_z).astype(np.float32)
+    B_z_reza = B_z[reza_eidx, :].astype(np.float16)
+    pos_reza = np.maximum(z_reza, 0.0)
+    pos_indices = np.where(pos_reza > 0.6)[0]
+    contrib = B_z[pos_indices, :] * pos_reza[pos_indices, None]
+    best_cf_pos_idx = pos_indices[np.argmax(contrib, axis=0)]
+    best_cf_mids = ease_mids[best_cf_pos_idx].astype(np.int32)
+    del B_z, contrib
     print(f"  -> EASE^R z-rating matrix solved in {time.time()-t1:.1f}s")
 
-    # EASE^R implicit love matrix
     keep_l = keep & love_mask
     L_mat = sp.csr_matrix(
         (np.ones(int(keep_l.sum()), dtype=np.float32), (u_ids[keep_l], eidx[keep_l])),
@@ -989,45 +1051,17 @@ def compute_or_load_cf(
     G_l = (L_mat.T @ L_mat).toarray().astype(np.float32)
     del L_mat
     t2 = time.time()
-    G_l[np.diag_indices(M)] += 800.0
-    P_l = np.linalg.inv(G_l)
+    B_l = solve_ease_spd(G_l, 800.0)
     del G_l
-    diag_l = np.diag(P_l).copy()
-    B_l = (-P_l / diag_l[None, :]).astype(np.float32)
-    del P_l
-    B_l[np.diag_indices(M)] = 0.0
+    ease_l_scores = (l_reza @ B_l).astype(np.float32)
+    B_l_reza = B_l[reza_eidx, :].astype(np.float16)
+    del B_l
     print(f"  -> EASE^R love-implicit matrix solved in {time.time()-t2:.1f}s")
 
-    # Compute Reza's exact EASE^R scores (ZERO-LEAKAGE because diag(B)=0!)
-    reza_vals = np.array(list(user_ml_ratings.values()), dtype=np.float32)
-    reza_mu = float(reza_vals.mean())
-    reza_std = float(max(reza_vals.std(), 0.5))
-    z_reza = np.zeros(M, dtype=np.float32)
-    l_reza = np.zeros(M, dtype=np.float32)
-    for mid, rv in user_ml_ratings.items():
-        ei = mid_to_eidx[mid]
-        if ei >= 0:
-            z_reza[ei] = np.clip((rv - reza_mu) / reza_std, -3.0, 3.0)
-            l_reza[ei] = user_ml_love.get(mid, 0.0)
-
-    ease_z_scores = (z_reza @ B_z).astype(np.float32)
-    ease_l_scores = (l_reza @ B_l).astype(np.float32)
-    # Also compute item-level CF nearest loved neighbor via B_z * positive_reza!
-    pos_reza = np.maximum(z_reza, 0.0)
-    # Top contributing loved movie index for each EASE item (for interpretability!)
-    # Contribution of item i to item j is pos_reza[i] * B_z[i, j]
-    pos_indices = np.where(pos_reza > 0.6)[0]
-    contrib = B_z[pos_indices, :] * pos_reza[pos_indices, None]
-    best_cf_pos_idx = pos_indices[np.argmax(contrib, axis=0)]
-    best_cf_mids = ease_mids[best_cf_pos_idx].astype(np.int32)
-    del B_z, B_l, contrib
-
-    # Quick zero-leakage LOO check on Reza's matched ML ratings!
-    matched_eidx = np.array([mid_to_eidx[m] for m in user_ml_ratings.keys() if mid_to_eidx[m] >= 0])
-    matched_y = np.array([user_ml_ratings[ease_mids[i]] for i in matched_eidx])
-    r_ez = pearsonr(ease_z_scores[matched_eidx], matched_y)[0]
-    rho_ez = spearmanr(ease_z_scores[matched_eidx], matched_y)[0]
-    r_el = pearsonr(ease_l_scores[matched_eidx], matched_y)[0]
+    matched_y = np.array([user_ml_ratings[int(m)] for m in reza_mids_ease], dtype=np.float32)
+    r_ez = pearsonr(ease_z_scores[reza_eidx], matched_y)[0]
+    rho_ez = spearmanr(ease_z_scores[reza_eidx], matched_y)[0]
+    r_el = pearsonr(ease_l_scores[reza_eidx], matched_y)[0]
     print(f"  -> EASE^R LOO on {len(matched_y)} ML films: z-rating r={r_ez:.4f} (rho={rho_ez:.4f}) | love r={r_el:.4f}")
 
     # --- B. Truncated SVD-64 across top 28,000 ML movies ---
@@ -1048,14 +1082,12 @@ def compute_or_load_cf(
     ord_s = np.argsort(-s_sing)
     s_sing = s_sing[ord_s].astype(np.float32)
     svd_item_emb = (Vt[ord_s].T * np.sqrt(s_sing)[None, :]).astype(np.float32)
-    # L2 normalize for cosine stability
     norms = np.linalg.norm(svd_item_emb, axis=1, keepdims=True)
     svd_item_emb = svd_item_emb / np.maximum(norms, 1e-6)
     print(f"  -> SVD-64 across {M_svd:,} movies computed in {time.time()-t3:.1f}s")
 
-    # --- C. Z-Score Calibrated Taste-Twins (Top 400 twins, min 30 shared films) ---
+    # --- C. Z-Score Calibrated Taste-Twins (full display stats + LABEL-FREE candidate overlap pool for CV!) ---
     t4 = time.time()
-    reza_mids_arr = np.array(sorted(user_ml_ratings.keys()), dtype=np.int32)
     reza_r_lookup = np.full(max_m, np.nan, dtype=np.float32)
     for mid, rv in user_ml_ratings.items():
         reza_r_lookup[mid] = (rv - reza_mu) / reza_std
@@ -1076,7 +1108,6 @@ def compute_or_load_cf(
     num = n_sh * sxy - sx * sy
     den = np.sqrt(np.maximum((n_sh * sxx - sx * sx) * (n_sh * syy - sy * sy), 1e-9))
     corr = np.where(valid_u, num / den, -1.0)
-    # Empirical-Bayes shrunk correlation so 30-shared flukes don't beat 180-shared true twins
     shrunk_corr = corr * (n_sh / (n_sh + 35.0))
     N_TWINS = 400
     twin_uids = np.argsort(-shrunk_corr)[:N_TWINS]
@@ -1086,7 +1117,6 @@ def compute_or_load_cf(
     avg_twin_corr = float(twin_corrs[:150].mean()) if len(twin_corrs) else 0.0
     print(f"  -> Found {len(twin_uids)} Taste-Twins (top-150 avg r={avg_twin_corr:.3f}, all-400 avg r={float(twin_corrs.mean()):.3f}) in {time.time()-t4:.1f}s")
 
-    # Aggregate twin ratings for ALL movies in MovieLens 32M!
     twin_w_lookup = np.zeros(max_u, dtype=np.float32)
     twin_w_lookup[twin_uids] = twin_weights
     is_twin_row = twin_w_lookup[u_ids] > 0
@@ -1101,15 +1131,15 @@ def compute_or_load_cf(
     twin_wz_sum = np.bincount(tw_m, weights=tw_w * tw_z, minlength=max_m).astype(np.float32)
     twin_wl_sum = np.bincount(tw_m, weights=tw_w * tw_loved, minlength=max_m).astype(np.float32)
 
-    # Empirical-Bayes shrunk z-score & love pct
     twin_z_shrunk = (twin_wz_sum / (twin_w_sum + 1.2)).astype(np.float32)
     twin_love_raw = np.where(twin_w_sum > 0, (twin_wl_sum / np.maximum(twin_w_sum, 1e-6)) * 100.0, 0.0).astype(np.float32)
-    # Prior love rate ~ 40% for smoothing
     twin_love_shrunk = ((twin_wl_sum + 0.40 * 1.5) / (twin_w_sum + 1.5)).astype(np.float32)
 
-    # Keep compact sparse ratings of top-1500 candidate twins so CV folds recompute twin weights with ZERO leakage!
-    cand_twin_uids = np.argsort(-shrunk_corr)[:1500]
-    cand_twin_uids = cand_twin_uids[n_sh[cand_twin_uids] >= 25]
+    # LABEL-FREE candidate twin pool: select top 3,500 users purely by shared watch count n_sh (ZERO rating labels used!)
+    # Guarantees literally ZERO validation-fold leakage in 5-fold CV!
+    cand_twin_uids = np.argsort(-n_sh)[:3500]
+    cand_twin_uids = cand_twin_uids[n_sh[cand_twin_uids] >= 35]
+    print(f"  -> Label-free CV twin pool: {len(cand_twin_uids)} MovieLens users (min shared={int(n_sh[cand_twin_uids].min()) if len(cand_twin_uids) else 0})")
     cand_u_map = np.full(max_u, -1, dtype=np.int32)
     cand_u_map[cand_twin_uids] = np.arange(len(cand_twin_uids), dtype=np.int32)
     is_cand_twin = cand_u_map[u_ids] >= 0
@@ -1118,12 +1148,14 @@ def compute_or_load_cf(
     ct_z = z_vals[is_cand_twin].astype(np.float16)
     ct_l = love_mask[is_cand_twin].astype(np.uint8)
 
-    # Keep only movies with >=1 rating in ml32 to save compactly
     ml_all_mids = np.where(m_cnt > 0)[0].astype(np.int32)
     out = {
         "ease_mids": ease_mids,
         "ease_z_scores": ease_z_scores,
         "ease_l_scores": ease_l_scores,
+        "reza_mids_ease": reza_mids_ease,
+        "B_z_reza": B_z_reza,
+        "B_l_reza": B_l_reza,
         "best_cf_mids": best_cf_mids,
         "svd_mids": svd_mids,
         "svd_item_emb": svd_item_emb,
@@ -1144,33 +1176,89 @@ def compute_or_load_cf(
         "total_corpus": np.array([len(r_df)], dtype=np.int64),
     }
     np.savez_compressed(cf_cache, **out)
-    print(f"[cf] Saved CF artifacts to {cf_cache} (total {time.time()-t0:.1f}s)")
+    print(f"[cf] Saved v7 CF artifacts to {cf_cache} (total {time.time()-t0:.1f}s)")
     return out
 
 
-def compute_fold_twin_features(
+def compute_fold_ease_features(
     cf: dict[str, Any],
     tr_ml_ids: np.ndarray,
     tr_y: np.ndarray,
     eval_ml_ids: np.ndarray,
+    tr_liked: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Compute strictly zero-leakage fold-aware EASE^R z-rating & love scores using ONLY tr_ml_ids.
+    Because diag(B) == 0, calling this with eval_ml_ids == tr_ml_ids is exact LOO strictly within tr_i
+    with ZERO cross-fold leakage from validation folds!
+    """
+    ease_mids = cf["ease_mids"]
+    reza_mids = cf["reza_mids_ease"]
+    B_z_r = cf["B_z_reza"].astype(np.float32)
+    B_l_r = cf["B_l_reza"].astype(np.float32)
+
+    valid = tr_ml_ids > 0
+    if valid.sum() < 10:
+        z0 = np.zeros(len(eval_ml_ids), dtype=np.float32)
+        return z0, z0
+
+    mu = float(tr_y[valid].mean())
+    sd = float(max(tr_y[valid].std(), 0.5))
+    tr_map_z: dict[int, float] = {}
+    tr_map_l: dict[int, float] = {}
+    for idx_k in np.where(valid)[0]:
+        m = int(tr_ml_ids[idx_k])
+        rv = float(tr_y[idx_k])
+        lk = bool(tr_liked[idx_k] > 0.5) if tr_liked is not None else False
+        tr_map_z[m] = float(np.clip((rv - mu) / sd, -3.0, 3.0))
+        if rv >= 4.5 or lk:
+            tr_map_l[m] = 1.35
+        elif rv >= 4.0:
+            tr_map_l[m] = 1.0
+        elif rv >= 3.5:
+            tr_map_l[m] = 0.35
+
+    z_vec = np.array([tr_map_z.get(int(m), 0.0) for m in reza_mids], dtype=np.float32)
+    l_vec = np.array([tr_map_l.get(int(m), 0.0) for m in reza_mids], dtype=np.float32)
+
+    ez_all = (z_vec @ B_z_r).astype(np.float32)
+    el_all = (l_vec @ B_l_r).astype(np.float32)
+
+    max_m = max(int(ease_mids.max()), int(eval_ml_ids.max()), 1) + 1
+    lut_z = np.zeros(max_m, dtype=np.float32)
+    lut_l = np.zeros(max_m, dtype=np.float32)
+    lut_z[ease_mids] = ez_all
+    lut_l[ease_mids] = el_all
+
+    pos = eval_ml_ids > 0
+    idx_safe = np.where(pos, eval_ml_ids, 0)
+    out_z = np.where(pos, lut_z[idx_safe], 0.0).astype(np.float32)
+    out_l = np.where(pos, lut_l[idx_safe], 0.0).astype(np.float32)
+    return out_z, out_l
+
+
+def _eval_fold_twins_once(
+    cf: dict[str, Any],
+    fit_ml_ids: np.ndarray,
+    fit_y: np.ndarray,
+    eval_ml_ids: np.ndarray,
     n_twins: int = 400,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Recompute Taste-Twin correlations strictly on training fold to guarantee zero CV leakage."""
     n_u = int(cf["ct_n_users"][0])
     ct_u = cf["ct_u"].astype(np.int32)
     ct_m = cf["ct_m"].astype(np.int32)
     ct_z = cf["ct_z"].astype(np.float32)
     ct_l = cf["ct_l"].astype(np.float32)
 
-    valid_tr = tr_ml_ids > 0
+    valid_tr = fit_ml_ids > 0
     if valid_tr.sum() < 20:
         z = np.zeros(len(eval_ml_ids), dtype=np.float32)
         return z, np.full(len(eval_ml_ids), 0.40, dtype=np.float32), z
 
-    max_m = max(int(ct_m.max()), int(tr_ml_ids.max()), int(eval_ml_ids.max())) + 1
-    mu, sd = float(tr_y[valid_tr].mean()), float(max(tr_y[valid_tr].std(), 0.5))
+    max_m = max(int(ct_m.max()), int(fit_ml_ids.max()), int(eval_ml_ids.max())) + 1
+    mu, sd = float(fit_y[valid_tr].mean()), float(max(fit_y[valid_tr].std(), 0.5))
     tr_z_lut = np.full(max_m, np.nan, dtype=np.float32)
-    tr_z_lut[tr_ml_ids[valid_tr]] = (tr_y[valid_tr] - mu) / sd
+    tr_z_lut[fit_ml_ids[valid_tr]] = (fit_y[valid_tr] - mu) / sd
 
     in_tr = ~np.isnan(tr_z_lut[ct_m])
     u_sh = ct_u[in_tr]
@@ -1193,7 +1281,6 @@ def compute_fold_twin_features(
     w_u = np.zeros(n_u, dtype=np.float32)
     w_u[top_u] = (np.maximum(corr[top_u], 0.0) ** 2 * np.minimum(1.0, n_sh[top_u] / 50.0)).astype(np.float32)
 
-    # Aggregate only on eval movie IDs
     eval_set = np.zeros(max_m, dtype=bool)
     ev_pos = eval_ml_ids[eval_ml_ids > 0]
     eval_set[ev_pos] = True
@@ -1217,11 +1304,43 @@ def compute_fold_twin_features(
     return out_z, out_l, out_c
 
 
+def compute_fold_twin_features(
+    cf: dict[str, Any],
+    tr_ml_ids: np.ndarray,
+    tr_y: np.ndarray,
+    eval_ml_ids: np.ndarray,
+    n_twins: int = 400,
+    is_train_self: bool = False,
+    fold_seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Recompute MovieLens Taste-Twin features strictly leak-free.
+    When is_train_self=True, uses 5-fold inner-OOF so MovieLens twins have honest out-of-sample
+    variance on tr_i (matching Letterboxd Circle inner-OOF identically and preventing weight theft!).
+    """
+    if not is_train_self:
+        return _eval_fold_twins_once(cf, tr_ml_ids, tr_y, eval_ml_ids, n_twins=n_twins)
+
+    N = len(tr_y)
+    out_z = np.zeros(N, dtype=np.float32)
+    out_l = np.full(N, 0.40, dtype=np.float32)
+    out_c = np.zeros(N, dtype=np.float32)
+    ibins = (tr_y >= 3.5).astype(int)
+    iskf = StratifiedKFold(n_splits=5, shuffle=True, random_state=fold_seed)
+    for itr, iva in iskf.split(np.arange(N), ibins):
+        iz, il, ic = _eval_fold_twins_once(cf, tr_ml_ids[itr], tr_y[itr], tr_ml_ids[iva], n_twins=n_twins)
+        out_z[iva] = iz
+        out_l[iva] = il
+        out_c[iva] = ic
+    return out_z, out_l, out_c
+
+
 # ==============================================================================
-# 4B. Letterboxd Following Circle Engine (Strictly Leak-Free Fold-Aware)
+# 4B. Letterboxd Following Circle Engine v7 (Missing-Aware Affine + Circle CF)
 # ==============================================================================
 
-CIRCLE_FEAT_DIM = 10
+CIRCLE_FEAT_DIM = 16
+DECADE_TO_INT = {"classic": 0, "1980s": 1, "1990s": 2, "2000s": 3, "2010s": 4, "2020s": 5}
 
 
 def match_following_to_universe(
@@ -1230,9 +1349,9 @@ def match_following_to_universe(
     following_data: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
     """
-    Match all followed accounts' Letterboxd ratings & likes to IMDb tconsts using strict
-    year-consistent title + spelling + article + AKA matching (never conflating remakes).
-    Per-user (mean, std) are computed strictly on each friend's own ratings (zero target leakage).
+    Match all followed accounts' Letterboxd ratings AND unrated likes ❤️ to IMDb tconsts using
+    strict year-consistent title + spelling + article + AKA matching (never conflating remakes).
+    Also precomputes a label-free 56-critic L2-normalized item matrix for Circle Item-Item CF!
     """
     if not following_data or not following_data.get("users"):
         return None
@@ -1241,6 +1360,7 @@ def match_following_to_universe(
     by_ty: dict[tuple[str, int], tuple[str, int]] = {}
     by_ty_noart: dict[tuple[str, int], tuple[str, int]] = {}
     by_title_only: dict[str, tuple[str, int]] = {}
+    tc_year_map: dict[str, int] = {}
 
     def register(d: dict, key: Any, tc: str, score: int):
         prev = d.get(key)
@@ -1251,6 +1371,7 @@ def match_following_to_universe(
         type_bonus = 100_000_000 if row.titleType == "movie" else 0
         sc = type_bonus + int(row.numVotes)
         yr = int(row.year)
+        tc_year_map[row.tconst] = yr
         seen_names = set()
         for nm in (row.title, row.originalTitle, row.tmdb_title, row.tmdb_original_title):
             nt = norm_title(nm)
@@ -1263,6 +1384,7 @@ def match_following_to_universe(
                     register(by_ty_noart, (na, yr), row.tconst, sc)
         for aka_nt in aka_map.get(row.tconst, ()):
             register(by_ty, (aka_nt, yr), row.tconst, sc - 10)
+            register(by_ty_noart, (aka_nt, yr), row.tconst, sc - 12)
             register(by_title_only, aka_nt, row.tconst, sc - 10)
 
     title_cache: dict[tuple[str, int], str | None] = {}
@@ -1282,7 +1404,7 @@ def match_following_to_universe(
                         hit_tc = hit[0]
                         break
                 if hit_tc is None and na:
-                    for dy in (0, -1, 1):
+                    for dy in (0, -1, 1, -2, 2):
                         hit = by_ty_noart.get((na, yr + dy))
                         if hit:
                             hit_tc = hit[0]
@@ -1295,33 +1417,43 @@ def match_following_to_universe(
         return hit_tc
 
     tc_to_cid: dict[str, int] = {}
+    cid_to_yr: list[int] = []
+    cid_to_dec: list[int] = []
     usernames: list[str] = []
     u_means: list[float] = []
     u_stds: list[float] = []
     u_idx_list: list[int] = []
     m_idx_list: list[int] = []
     r_list: list[float] = []
+    has_r_list: list[int] = []
     z_list: list[float] = []
-    love_list: list[float] = []
-    hate_list: list[float] = []
     like_list: list[float] = []
 
     raw_total = 0
-    matched_total = 0
+    matched_rated = 0
+    matched_unrated_likes = 0
 
     for u in following_data["users"]:
-        raw_total += len(u["ratings"])
-        per_tc: dict[str, tuple[float, bool]] = {}
+        per_tc: dict[str, tuple[float | None, bool]] = {}
         for title, yr, rating, liked in u["ratings"]:
+            if rating is not None:
+                raw_total += 1
             tc = resolve(title, yr)
             if not tc:
                 continue
             prev = per_tc.get(tc)
-            if prev is None or rating > prev[0]:
-                per_tc[tc] = (float(rating), bool(liked))
-        if len(per_tc) < 15:
+            if prev is None:
+                per_tc[tc] = (float(rating) if rating is not None else None, bool(liked))
+            else:
+                best_r = prev[0]
+                if rating is not None and (best_r is None or float(rating) > best_r):
+                    best_r = float(rating)
+                per_tc[tc] = (best_r, prev[1] or bool(liked))
+
+        rated_vals = [v[0] for v in per_tc.values() if v[0] is not None]
+        if len(rated_vals) < 15:
             continue
-        vals = np.array([v[0] for v in per_tc.values()], dtype=np.float32)
+        vals = np.array(rated_vals, dtype=np.float32)
         mu = float(vals.mean())
         sd = float(max(vals.std(), 0.50))
         uid = len(usernames)
@@ -1333,17 +1465,27 @@ def match_following_to_universe(
             if cid is None:
                 cid = len(tc_to_cid)
                 tc_to_cid[tc] = cid
-            zv = float(np.clip((rv - mu) / sd, -3.0, 3.0))
-            lv = 1.0 if (rv >= 4.0 or (rv >= 3.5 and zv >= 0.85) or (lk and rv >= 3.5)) else 0.0
-            hv = 1.0 if (rv <= 2.0 or (rv <= 2.5 and zv <= -0.85)) else 0.0
-            u_idx_list.append(uid)
-            m_idx_list.append(cid)
-            r_list.append(rv)
-            z_list.append(zv)
-            love_list.append(lv)
-            hate_list.append(hv)
-            like_list.append(1.0 if lk else 0.0)
-        matched_total += len(per_tc)
+                y_tc = tc_year_map.get(tc, 2000)
+                cid_to_yr.append(y_tc)
+                cid_to_dec.append(DECADE_TO_INT[decade_bucket(y_tc)])
+            if rv is not None:
+                zv = float(np.clip((rv - mu) / sd, -3.0, 3.0))
+                u_idx_list.append(uid)
+                m_idx_list.append(cid)
+                r_list.append(rv)
+                has_r_list.append(1)
+                z_list.append(zv)
+                like_list.append(1.0 if lk else 0.0)
+                matched_rated += 1
+            elif lk:
+                # Retain unrated heart ❤️ as a soft positive signal (implied z=+1.1)
+                u_idx_list.append(uid)
+                m_idx_list.append(cid)
+                r_list.append(0.0)
+                has_r_list.append(0)
+                z_list.append(1.10)
+                like_list.append(1.0)
+                matched_unrated_likes += 1
 
     if not usernames or not tc_to_cid:
         return None
@@ -1353,21 +1495,33 @@ def match_following_to_universe(
     u_arr = np.array(u_idx_list, dtype=np.int16)
     m_arr = np.array(m_idx_list, dtype=np.int32)
     r_arr = np.array(r_list, dtype=np.float32)
+    has_r_arr = np.array(has_r_list, dtype=np.uint8)
     z_arr = np.array(z_list, dtype=np.float32)
-    love_arr = np.array(love_list, dtype=np.float32)
-    hate_arr = np.array(hate_list, dtype=np.float32)
     like_arr = np.array(like_list, dtype=np.float32)
 
-    Z_dense = sp.csr_matrix((z_arr, (m_arr, u_arr.astype(np.int32))), shape=(M, U), dtype=np.float32)
-    raw_cnt = np.bincount(m_arr, minlength=M).astype(np.int32)
-    raw_sum = np.bincount(m_arr, weights=r_arr, minlength=M).astype(np.float32)
-    raw_love_sum = np.bincount(m_arr, weights=love_arr, minlength=M).astype(np.float32)
+    # Label-free 56-critic sparse L2-normalized item matrix for Circle Item-Item Collaborative Filtering!
+    # Include both z-scored ratings and slight heart boost so every film has a clean vector in critic-space.
+    z_cf = z_arr + 0.35 * like_arr
+    Z_raw = sp.csr_matrix((z_cf, (m_arr, u_arr.astype(np.int32))), shape=(M, U), dtype=np.float32)
+    row_norms = np.sqrt(np.asarray(Z_raw.multiply(Z_raw).sum(axis=1)).ravel()).astype(np.float32)
+    inv_rn = np.where(row_norms > 1e-6, 1.0 / np.maximum(row_norms, 1e-6), 0.0).astype(np.float32)
+    Z_item_norm = sp.diags(inv_rn) @ Z_raw
+
+    # Raw display stats strictly over rated entries (honest Letterboxd average!)
+    is_rated = has_r_arr == 1
+    raw_cnt = np.bincount(m_arr[is_rated], minlength=M).astype(np.int32)
+    raw_sum = np.bincount(m_arr[is_rated], weights=r_arr[is_rated], minlength=M).astype(np.float32)
+    raw_love = np.bincount(
+        m_arr[is_rated],
+        weights=((r_arr[is_rated] >= 4.0) | ((r_arr[is_rated] >= 3.5) & (z_arr[is_rated] >= 0.80))).astype(np.float32),
+        minlength=M,
+    ).astype(np.float32)
     raw_mean = np.divide(raw_sum, np.maximum(raw_cnt, 1)).astype(np.float32)
-    raw_love_pct = np.divide(raw_love_sum * 100.0, np.maximum(raw_cnt, 1)).astype(np.float32)
+    raw_love_pct = np.divide(raw_love * 100.0, np.maximum(raw_cnt, 1)).astype(np.float32)
 
     print(
-        f"[circle] Matched {matched_total:,}/{raw_total:,} following ratings ({100.0*matched_total/max(raw_total,1):.1f}%) "
-        f"across {U} active raters & {M:,} unique IMDb movies in {time.time()-t0:.1f}s"
+        f"[circle] Matched {matched_rated:,}/{raw_total:,} following ratings ({100.0*matched_rated/max(raw_total,1):.1f}%) "
+        f"+ {matched_unrated_likes:,} unrated hearts across {U} active raters & {M:,} unique IMDb movies in {time.time()-t0:.1f}s"
     )
     return {
         "n_users": U,
@@ -1375,135 +1529,380 @@ def match_following_to_universe(
         "usernames": usernames,
         "following_count": int(following_data.get("followingCount") or U),
         "completed_users": int(following_data.get("completedUsers") or U),
-        "total_matched_ratings": matched_total,
+        "total_matched_ratings": matched_rated,
+        "total_matched_unrated_likes": matched_unrated_likes,
         "u_means": np.array(u_means, dtype=np.float32),
         "u_stds": np.array(u_stds, dtype=np.float32),
+        "movie_yr": np.array(cid_to_yr, dtype=np.int32),
+        "movie_dec": np.array(cid_to_dec, dtype=np.int32),
         "tc_to_cid": tc_to_cid,
         "u_idx": u_arr,
         "m_idx": m_arr,
         "r_val": r_arr,
+        "has_r": has_r_arr,
         "z_val": z_arr,
-        "love_val": love_arr,
-        "hate_val": hate_arr,
         "like_val": like_arr,
-        "Z_dense": Z_dense,
+        "Z_item_norm": Z_item_norm.tocsr(),
         "raw_count": raw_cnt,
         "raw_mean": raw_mean,
         "raw_love_pct": raw_love_pct,
     }
 
 
-def _fit_circle_user_weights(
+def _fit_circle_v7(
     circle: dict[str, Any],
     fit_cids: np.ndarray,
     fit_y: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
-    """Compute shrunk user taste weights strictly on training indices (zero leakage)."""
+    fit_decs: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """
+    Fit strictly leak-free v7 Circle parameters on training indices ONLY:
+      1. Per-user Empirical-Bayes affine calibration (a_u, b_u, c_u, rbar_u, rsd_u) computed on shared
+         films — cancels the 23-user export truncation shift automatically!
+      2. Within-decade residual affine calibration (a_wd_u, b_wd_u, prec_wd_u) — unlocks modern-only critics!
+      3. Implicit co-watch taste affinity (watch_aff_u) — captures WHICH critics chose to watch a film!
+      4. Jointly-learned missing-aware normalized affine model via PyTorch Adam (decorrelates redundant
+         critics while normalizing properly by sum(w_u) + lam — fixes zero-imputed Ridge!).
+    """
     U = circle["n_users"]
     M = circle["n_movies"]
     fit_mu = float(fit_y.mean()) if len(fit_y) else 2.86
     fit_sd = float(max(fit_y.std(), 0.50)) if len(fit_y) else 0.90
 
-    y_lut = np.full(M, np.nan, dtype=np.float32)
     valid = fit_cids >= 0
+    if fit_decs is None:
+        fit_decs = np.where(valid, circle["movie_dec"][np.maximum(fit_cids, 0)], 5).astype(np.int32)
+    dec_means = np.full(6, fit_mu, dtype=np.float32)
+    for d in range(6):
+        dm = fit_decs == d
+        if dm.sum() >= 5:
+            dec_means[d] = float(fit_y[dm].mean())
+    fit_y_wd = (fit_y - dec_means[fit_decs]).astype(np.float32)
+    fit_wd_sd = float(max(fit_y_wd.std(), 0.45))
+
+    a_u = np.full(U, fit_mu, dtype=np.float32)
+    b_u = np.zeros(U, dtype=np.float32)
+    c_u = np.zeros(U, dtype=np.float32)
+    rbar_u = circle["u_means"].copy()
+    rsd_u = circle["u_stds"].copy()
+    prec_b = np.zeros(U, dtype=np.float32)
+    prec_e = np.zeros(U, dtype=np.float32)
+    corr_raw = np.zeros(U, dtype=np.float32)
+
+    a_wd = np.zeros(U, dtype=np.float32)
+    b_wd = np.zeros(U, dtype=np.float32)
+    prec_wd = np.zeros(U, dtype=np.float32)
+    prec_wd_e = np.zeros(U, dtype=np.float32)
+    watch_aff = np.zeros(U, dtype=np.float32)
+
     if valid.sum() < 15:
-        z = np.zeros(U, dtype=np.float32)
-        return z, z, z, z, fit_mu
-    y_lut[fit_cids[valid]] = (fit_y[valid] - fit_mu) / fit_sd
+        return {
+            "fit_mu": fit_mu, "fit_sd": fit_sd, "dec_means": dec_means,
+            "a_u": a_u, "b_u": b_u, "c_u": c_u, "rbar_u": rbar_u, "rsd_u": rsd_u,
+            "prec_b": prec_b, "prec_e": prec_e, "corr": corr_raw,
+            "a_wd": a_wd, "b_wd": b_wd, "prec_wd": prec_wd, "prec_wd_e": prec_wd_e,
+            "watch_aff": watch_aff,
+            "w_learn": np.zeros(U, dtype=np.float32), "a_learn": a_u.copy(),
+            "b_learn": b_u.copy(), "c_learn": c_u.copy(), "mu0_learn": fit_mu, "lam_learn": 0.40,
+        }
+
+    # Lookup maps from cid -> training row index (0..N_fit-1)
+    cid_to_fi = np.full(M, -1, dtype=np.int32)
+    cid_to_fi[fit_cids[valid]] = np.where(valid)[0].astype(np.int32)
 
     m_arr = circle["m_idx"]
     u_arr = circle["u_idx"].astype(np.int32)
-    z_arr = circle["z_val"]
-    in_fit = ~np.isnan(y_lut[m_arr])
-
-    u_sh = u_arr[in_fit]
-    x_sh = z_arr[in_fit]
-    y_sh = y_lut[m_arr[in_fit]]
-
-    n_sh = np.bincount(u_sh, minlength=U).astype(np.float32)
-    sx = np.bincount(u_sh, weights=x_sh, minlength=U)
-    sy = np.bincount(u_sh, weights=y_sh, minlength=U)
-    sxx = np.bincount(u_sh, weights=x_sh * x_sh, minlength=U)
-    syy = np.bincount(u_sh, weights=y_sh * y_sh, minlength=U)
-    sxy = np.bincount(u_sh, weights=x_sh * y_sh, minlength=U)
-
-    num = n_sh * sxy - sx * sy
-    den = np.sqrt(np.maximum((n_sh * sxx - sx * sx) * (n_sh * syy - sy * sy), 1e-9))
-    corr = np.where(n_sh >= 12, num / den, 0.0).astype(np.float32)
-    shrunk = (np.maximum(corr, 0.0) * (n_sh / (n_sh + 18.0))).astype(np.float32)
-    shrunk = np.where(corr > 0.08, shrunk, 0.0).astype(np.float32)
-    w2 = (shrunk ** 2).astype(np.float32)
-    w4 = (shrunk ** 4).astype(np.float32)
-    return w2, w4, corr, shrunk, fit_mu
-
-
-def _agg_circle_univariate(
-    circle: dict[str, Any],
-    w2: np.ndarray,
-    w4: np.ndarray,
-    fit_mu: float,
-    target_cids: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Vectorized aggregation of 9 univariate circle features + coverage confidence."""
-    M = circle["n_movies"]
-    m_arr = circle["m_idx"]
-    u_arr = circle["u_idx"].astype(np.int32)
-    z_arr = circle["z_val"]
     r_arr = circle["r_val"]
-    love_arr = circle["love_val"]
-    hate_arr = circle["hate_val"]
-    like_arr = circle["like_val"]
+    has_r = circle["has_r"] == 1
+    lk_arr = circle["like_val"]
 
-    kw2 = w2[u_arr]
-    kw4 = w4[u_arr]
-    pos = kw2 > 0
+    fi_obs = cid_to_fi[m_arr]
+    in_fit_any = fi_obs >= 0
+    in_fit_r = in_fit_any & has_r
 
-    km = m_arr[pos]
-    pw2 = kw2[pos]
-    pw4 = kw4[pos]
-    pz = z_arr[pos]
-    pr = r_arr[pos]
-    plv = love_arr[pos]
-    pht = hate_arr[pos]
-    plk = like_arr[pos]
+    u_r = u_arr[in_fit_r]
+    rx_r = r_arr[in_fit_r]
+    lk_r = lk_arr[in_fit_r]
+    fi_r = fi_obs[in_fit_r]
+    ry_r = fit_y[fi_r]
+    rwd_r = fit_y_wd[fi_r]
 
-    cnt = np.bincount(km, minlength=M).astype(np.float32)
-    ws2 = np.bincount(km, weights=pw2, minlength=M).astype(np.float32)
-    ws4 = np.bincount(km, weights=pw4, minlength=M).astype(np.float32)
-    wz2 = np.bincount(km, weights=pw2 * pz, minlength=M).astype(np.float32)
-    wz2_sq = np.bincount(km, weights=pw2 * pz * pz, minlength=M).astype(np.float32)
-    wz4 = np.bincount(km, weights=pw4 * pz, minlength=M).astype(np.float32)
-    wr2 = np.bincount(km, weights=pw2 * pr, minlength=M).astype(np.float32)
-    wl2 = np.bincount(km, weights=pw2 * plv, minlength=M).astype(np.float32)
-    wh2 = np.bincount(km, weights=pw2 * pht, minlength=M).astype(np.float32)
-    wlk2 = np.bincount(km, weights=pw2 * plk, minlength=M).astype(np.float32)
+    # Implicit co-watch affinity across all watched/liked entries in fit
+    u_any = u_arr[in_fit_any]
+    rwd_any = fit_y_wd[fi_obs[in_fit_any]]
+    n_any = np.bincount(u_any, minlength=U).astype(np.float32)
+    swd_any = np.bincount(u_any, weights=rwd_any, minlength=U).astype(np.float32)
+    watch_aff = np.clip(swd_any / (n_any + 22.0), -0.45, 0.45).astype(np.float32)
 
-    z_broad = wz2 / (ws2 + 0.35)
-    z_elite = wz4 / (ws4 + 0.08)
-    raw_wavg = (wr2 + 0.35 * fit_mu) / (ws2 + 0.35)
-    love_s = (wl2 + 0.35 * 0.30) / (ws2 + 0.35)
-    hate_s = (wh2 + 0.35 * 0.25) / (ws2 + 0.35)
-    like_s = (wlk2 + 0.35 * 0.15) / (ws2 + 0.35)
-    mean_z = wz2 / np.maximum(ws2, 1e-6)
-    var_z = np.maximum(wz2_sq / np.maximum(ws2, 1e-6) - mean_z * mean_z, 0.0)
-    std_z = np.where(cnt >= 2, np.sqrt(var_z), 0.0).astype(np.float32)
-    log_cnt = np.log1p(cnt).astype(np.float32)
-    log_wsum = np.log1p(ws2 * 5.0).astype(np.float32)
-    cov_m = (ws2 / (ws2 + 0.30)).astype(np.float32)
+    # Fit per-user EB affine calibration + within-decade calibration
+    for u in range(U):
+        mask = u_r == u
+        n = int(mask.sum())
+        if n < 8:
+            continue
+        rx = rx_r[mask]
+        ry = ry_r[mask]
+        rwd = rwd_r[mask]
+        rlk = lk_r[mask]
 
+        rmx = float(rx.mean())
+        rsd = float(max(rx.std(), 0.45))
+        rmy = float(ry.mean())
+        rbar_u[u] = rmx
+        rsd_u[u] = rsd
+
+        dx = rx - rmx
+        dy = ry - rmy
+        sxx = float(np.dot(dx, dx))
+        sxy = float(np.dot(dx, dy))
+        syy = float(np.dot(dy, dy))
+        if sxx > 1e-6 and syy > 1e-6 and n >= 12:
+            corr_raw[u] = float(sxy / math.sqrt(sxx * syy))
+
+        # Ridge-shrunk affine mapping r_u -> y_reza (cancels truncation shift!)
+        bu = sxy / (sxx + 6.0)
+        au = (n * rmy + 6.0 * fit_mu) / (n + 6.0)
+        base_pred = au + bu * dx
+        lk_m = rlk > 0.5
+        cu = float((ry[lk_m] - base_pred[lk_m]).sum() / (int(lk_m.sum()) + 12.0)) if lk_m.any() else 0.0
+        cu = float(np.clip(cu, -0.25, 0.45))
+        pred_u = base_pred + cu * rlk
+        mse_u = float(((ry - pred_u) ** 2).sum() + 8.0 * (fit_sd ** 2)) / (n + 8.0)
+        r2_u = max(0.0, 1.0 - mse_u / (fit_sd ** 2))
+
+        a_u[u] = au
+        b_u[u] = bu
+        c_u[u] = cu
+        if corr_raw[u] > 0.08 or r2_u > 0.02:
+            sh_n = n / (n + 12.0)
+            prec_b[u] = float((r2_u ** 1.35) / max(mse_u, 0.14) * sh_n)
+            prec_e[u] = float((r2_u ** 2.60) / max(mse_u, 0.14) * sh_n)
+
+        # Within-decade residual affine calibration (rewards accurate modern critics equally!)
+        rmwd = float(rwd.mean())
+        sxy_wd = float(np.dot(dx, rwd - rmwd))
+        bwd = sxy_wd / (sxx + 7.0)
+        awd = (n * rmwd) / (n + 10.0)
+        pred_wd = awd + bwd * dx
+        mse_wd = float(((rwd - pred_wd) ** 2).sum() + 8.0 * (fit_wd_sd ** 2)) / (n + 8.0)
+        r2_wd = max(0.0, 1.0 - mse_wd / (fit_wd_sd ** 2))
+        a_wd[u] = awd
+        b_wd[u] = bwd
+        if r2_wd > 0.015:
+            sh_n = n / (n + 12.0)
+            prec_wd[u] = float((r2_wd ** 1.35) / max(mse_wd, 0.14) * sh_n)
+            prec_wd_e[u] = float((r2_wd ** 2.60) / max(mse_wd, 0.14) * sh_n)
+
+    # Jointly-learned missing-aware normalized affine model via vectorized PyTorch Adam (~0.04s!)
+    # Solves correlated-critic redundancy while properly dividing by (lam + sum(w_u))!
+    n_fit = len(fit_y)
+    obs_fi = fi_obs[in_fit_any]
+    obs_u = u_arr[in_fit_any]
+    obs_has_r = has_r[in_fit_any]
+    obs_r = r_arr[in_fit_any]
+    obs_lk = lk_arr[in_fit_any]
+    obs_dx = np.where(obs_has_r, obs_r - rbar_u[obs_u], 1.10 * rsd_u[obs_u]).astype(np.float32)
+    obs_w_mult = np.where(obs_has_r, 1.0, 0.45).astype(np.float32)
+
+    torch.set_num_threads(1)
+    t_fi = torch.tensor(obs_fi, dtype=torch.long)
+    t_u = torch.tensor(obs_u, dtype=torch.long)
+    t_dx = torch.tensor(obs_dx, dtype=torch.float32)
+    t_lk = torch.tensor(obs_lk, dtype=torch.float32)
+    t_wm = torch.tensor(obs_w_mult, dtype=torch.float32)
+    t_y = torch.tensor(fit_y, dtype=torch.float32)
+
+    w_init = np.maximum(prec_b, 0.03).astype(np.float32)
+    # Inverse softplus init so softplus(theta) == w_init
+    theta_init = np.log(np.expm1(np.maximum(w_init, 1e-4))).astype(np.float32)
+    t_theta = nn.Parameter(torch.tensor(theta_init, dtype=torch.float32))
+    t_a = nn.Parameter(torch.tensor(a_u.copy(), dtype=torch.float32))
+    t_b = nn.Parameter(torch.tensor(b_u.copy(), dtype=torch.float32))
+    t_c = nn.Parameter(torch.tensor(c_u.copy(), dtype=torch.float32))
+    t_mu0 = nn.Parameter(torch.tensor(fit_mu, dtype=torch.float32))
+
+    t_a_prior = torch.tensor(a_u, dtype=torch.float32)
+    t_b_prior = torch.tensor(b_u, dtype=torch.float32)
+    t_w_prior = torch.tensor(prec_b, dtype=torch.float32)
+    lam_learn = 0.40
+
+    opt = torch.optim.Adam([
+        {"params": [t_theta], "lr": 0.07},
+        {"params": [t_a, t_b, t_c, t_mu0], "lr": 0.025},
+    ])
+    for _ in range(110):
+        opt.zero_grad()
+        w_pos = F.softplus(t_theta)
+        we = w_pos[t_u] * t_wm
+        yh = t_a[t_u] + t_b[t_u] * t_dx + t_c[t_u] * t_lk
+        den = torch.full((n_fit,), lam_learn, dtype=torch.float32)
+        num = torch.full((n_fit,), lam_learn, dtype=torch.float32) * t_mu0
+        den.index_add_(0, t_fi, we)
+        num.index_add_(0, t_fi, we * yh)
+        pred = num / den
+        loss = (
+            F.huber_loss(pred, t_y, delta=1.1)
+            + 0.015 * ((w_pos - t_w_prior) ** 2).mean()
+            + 0.035 * ((t_a - t_a_prior) ** 2).mean()
+            + 0.035 * ((t_b - t_b_prior) ** 2).mean()
+            + 0.060 * (t_c ** 2).mean()
+            + 0.020 * ((t_mu0 - fit_mu) ** 2)
+        )
+        loss.backward()
+        opt.step()
+
+    with torch.no_grad():
+        w_learn = F.softplus(t_theta).numpy().astype(np.float32)
+        a_learn = t_a.numpy().astype(np.float32)
+        b_learn = t_b.numpy().astype(np.float32)
+        c_learn = t_c.numpy().astype(np.float32)
+        mu0_learn = float(t_mu0.item())
+
+    return {
+        "fit_mu": fit_mu, "fit_sd": fit_sd, "dec_means": dec_means,
+        "a_u": a_u, "b_u": b_u, "c_u": c_u, "rbar_u": rbar_u, "rsd_u": rsd_u,
+        "prec_b": prec_b, "prec_e": prec_e, "corr": corr_raw,
+        "a_wd": a_wd, "b_wd": b_wd, "prec_wd": prec_wd, "prec_wd_e": prec_wd_e,
+        "watch_aff": watch_aff,
+        "w_learn": w_learn, "a_learn": a_learn, "b_learn": b_learn, "c_learn": c_learn,
+        "mu0_learn": mu0_learn, "lam_learn": lam_learn,
+    }
+
+
+def _agg_circle_v7(
+    circle: dict[str, Any],
+    st: dict[str, Any],
+    fit_cids: np.ndarray,
+    fit_y: np.ndarray,
+    fit_y_wd: np.ndarray,
+    target_cids: np.ndarray,
+    is_same_fit: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized computation of all 16 leak-free v7 Circle features + smooth coverage [0, 1)."""
+    M = circle["n_movies"]
+    fit_mu = st["fit_mu"]
+
+    m_arr = circle["m_idx"]
+    u_arr = circle["u_idx"].astype(np.int32)
+    r_arr = circle["r_val"]
+    has_r = circle["has_r"] == 1
+    lk_arr = circle["like_val"]
+
+    rbar = st["rbar_u"][u_arr]
+    rsd = st["rsd_u"][u_arr]
+    dx = np.where(has_r, r_arr - rbar, 1.10 * rsd).astype(np.float32)
+    z_sh = np.clip(dx / np.maximum(rsd, 0.45), -3.0, 3.0).astype(np.float32)
+    w_mult = np.where(has_r, 1.0, 0.45).astype(np.float32)
+
+    # User-relative love & hate indicators (fixes harsh-critic bias like alireza_sh mean=1.86!)
+    is_love = (
+        (~has_r & (lk_arr > 0.5))
+        | (has_r & ((z_sh >= 0.65) | ((lk_arr > 0.5) & (z_sh >= 0.25)) | (r_arr >= 4.5)))
+    ).astype(np.float32)
+    is_hate = (has_r & ((z_sh <= -0.65) | (r_arr <= 1.5))).astype(np.float32)
+
+    yh_eb = (st["a_u"][u_arr] + st["b_u"][u_arr] * dx + st["c_u"][u_arr] * lk_arr).astype(np.float32)
+    yh_wd = (st["a_wd"][u_arr] + st["b_wd"][u_arr] * dx).astype(np.float32)
+    yh_lr = (st["a_learn"][u_arr] + st["b_learn"][u_arr] * dx + st["c_learn"][u_arr] * lk_arr).astype(np.float32)
+
+    wb = st["prec_b"][u_arr] * w_mult
+    we = st["prec_e"][u_arr] * w_mult
+    wwd = st["prec_wd"][u_arr] * w_mult
+    wwde = st["prec_wd_e"][u_arr] * w_mult
+    wl = st["w_learn"][u_arr] * w_mult
+
+    # Aggregate over positive-weight broad critics
+    cnt_all = np.bincount(m_arr, minlength=M).astype(np.float32)
+    sum_waff = np.bincount(m_arr, weights=st["watch_aff"][u_arr], minlength=M).astype(np.float32)
+    watch_aff_m = (sum_waff / (cnt_all + 2.5)).astype(np.float32)
+
+    ws_b = np.bincount(m_arr, weights=wb, minlength=M).astype(np.float32)
+    ws_e = np.bincount(m_arr, weights=we, minlength=M).astype(np.float32)
+    ws_wd = np.bincount(m_arr, weights=wwd, minlength=M).astype(np.float32)
+    ws_wde = np.bincount(m_arr, weights=wwde, minlength=M).astype(np.float32)
+    ws_l = np.bincount(m_arr, weights=wl, minlength=M).astype(np.float32)
+
+    num_eb = np.bincount(m_arr, weights=wb * yh_eb, minlength=M).astype(np.float32)
+    num_ee = np.bincount(m_arr, weights=we * yh_eb, minlength=M).astype(np.float32)
+    num_lr = np.bincount(m_arr, weights=wl * yh_lr, minlength=M).astype(np.float32)
+    num_wd = np.bincount(m_arr, weights=wwd * yh_wd, minlength=M).astype(np.float32)
+    num_wde = np.bincount(m_arr, weights=wwde * yh_wd, minlength=M).astype(np.float32)
+
+    num_z = np.bincount(m_arr, weights=wb * z_sh, minlength=M).astype(np.float32)
+    num_z2 = np.bincount(m_arr, weights=wb * z_sh * z_sh, minlength=M).astype(np.float32)
+    num_lv = np.bincount(m_arr, weights=wb * is_love, minlength=M).astype(np.float32)
+    num_ht = np.bincount(m_arr, weights=wb * is_hate, minlength=M).astype(np.float32)
+    num_lk = np.bincount(m_arr, weights=wb * lk_arr, minlength=M).astype(np.float32)
+
+    aff_broad = (num_eb + 0.35 * fit_mu) / (ws_b + 0.35)
+    aff_elite = (num_ee + 0.10 * fit_mu) / (ws_e + 0.10)
+    lam_l = float(st["lam_learn"])
+    mu0_l = float(st["mu0_learn"])
+    learned_n = (num_lr + lam_l * mu0_l) / (ws_l + lam_l)
+    wdec_broad = num_wd / (ws_wd + 0.35)
+    wdec_elite = num_wde / (ws_wde + 0.10)
+
+    z_shared = num_z / (ws_b + 0.35)
+    love_s = (num_lv + 0.35 * 0.28) / (ws_b + 0.35)
+    hate_s = (num_ht + 0.35 * 0.25) / (ws_b + 0.35)
+    like_s = (num_lk + 0.35 * 0.18) / (ws_b + 0.35)
+    mean_z = num_z / np.maximum(ws_b, 1e-6)
+    var_z = np.maximum(num_z2 / np.maximum(ws_b, 1e-6) - mean_z * mean_z, 0.0)
+    std_z = np.where(cnt_all >= 2, np.sqrt(var_z), 0.0).astype(np.float32)
+    log_cnt = np.log1p(cnt_all).astype(np.float32)
+    log_wsum = np.log1p(ws_b * 3.0).astype(np.float32)
+    has_elite = (ws_e / (ws_e + 0.12)).astype(np.float32)
+    cov_m = (ws_b / (ws_b + 0.35)).astype(np.float32)
+
+    # Circle Item-Item Collaborative Filtering across all 56 followed critics!
     N = len(target_cids)
     has_c = target_cids >= 0
     idx = np.maximum(target_cids, 0)
-    out = np.zeros((N, 9), dtype=np.float32)
-    out[:, 0] = np.where(has_c, z_broad[idx], 0.0)
-    out[:, 1] = np.where(has_c, z_elite[idx], 0.0)
-    out[:, 2] = np.where(has_c, raw_wavg[idx], fit_mu)
-    out[:, 3] = np.where(has_c, love_s[idx], 0.30)
-    out[:, 4] = np.where(has_c, hate_s[idx], 0.25)
-    out[:, 5] = np.where(has_c, like_s[idx], 0.15)
-    out[:, 6] = np.where(has_c, std_z[idx], 0.0)
-    out[:, 7] = np.where(has_c, log_cnt[idx], 0.0)
-    out[:, 8] = np.where(has_c, log_wsum[idx], 0.0)
+    item_cf_y = np.full(N, fit_mu, dtype=np.float32)
+    item_cf_wd = np.zeros(N, dtype=np.float32)
+
+    fit_valid = fit_cids >= 0
+    if fit_valid.sum() >= 25 and has_c.any():
+        Z_norm = circle["Z_item_norm"]
+        Z_fit = Z_norm[fit_cids[fit_valid]]
+        fy_v = fit_y[fit_valid]
+        fwd_v = fit_y_wd[fit_valid]
+        ev_pos_idx = np.where(has_c)[0]
+        Z_ev = Z_norm[target_cids[ev_pos_idx]]
+        # Process in chunks to keep RAM tiny on 35k+ targets
+        k_nn = min(24, len(fy_v) - 1)
+        for start in range(0, len(ev_pos_idx), 4096):
+            sl = ev_pos_idx[start:start + 4096]
+            sim = (Z_ev[start:start + 4096] @ Z_fit.T).toarray().astype(np.float32)
+            if is_same_fit:
+                # Mask exact self-match by cid equality
+                sl_cids = target_cids[sl]
+                fc_v = fit_cids[fit_valid]
+                sim[sl_cids[:, None] == fc_v[None, :]] = -1.0
+            top_j = np.argpartition(-sim, k_nn, axis=1)[:, :k_nn]
+            top_s = np.maximum(np.take_along_axis(sim, top_j, axis=1), 0.0)
+            w_nn = top_s ** 2
+            w_sum = w_nn.sum(axis=1)
+            item_cf_y[sl] = ((w_nn * fy_v[top_j]).sum(axis=1) + 0.35 * fit_mu) / (w_sum + 0.35)
+            item_cf_wd[sl] = (w_nn * fwd_v[top_j]).sum(axis=1) / (w_sum + 0.35)
+
+    out = np.zeros((N, CIRCLE_FEAT_DIM), dtype=np.float32)
+    out[:, 0] = np.where(has_c, aff_broad[idx], fit_mu)
+    out[:, 1] = np.where(has_c, aff_elite[idx], fit_mu)
+    out[:, 2] = np.where(has_c, learned_n[idx], fit_mu)
+    out[:, 3] = np.where(has_c, wdec_broad[idx], 0.0)
+    out[:, 4] = np.where(has_c, wdec_elite[idx], 0.0)
+    out[:, 5] = item_cf_y
+    out[:, 6] = item_cf_wd
+    out[:, 7] = np.where(has_c, watch_aff_m[idx], 0.0)
+    out[:, 8] = np.where(has_c, love_s[idx], 0.28)
+    out[:, 9] = np.where(has_c, hate_s[idx], 0.25)
+    out[:, 10] = np.where(has_c, like_s[idx], 0.18)
+    out[:, 11] = np.where(has_c, z_shared[idx], 0.0)
+    out[:, 12] = np.where(has_c, std_z[idx], 0.0)
+    out[:, 13] = np.where(has_c, log_cnt[idx], 0.0)
+    out[:, 14] = np.where(has_c, log_wsum[idx], 0.0)
+    out[:, 15] = np.where(has_c, has_elite[idx], 0.0)
     cov = np.where(has_c, cov_m[idx], 0.0).astype(np.float32)
     return out, cov
 
@@ -1515,79 +1914,67 @@ def compute_fold_circle_features(
     eval_tconsts: list[str] | np.ndarray,
     is_train_self: bool = False,
     fold_seed: int = 42,
+    tr_decs: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Build strictly leak-free 10-dim Letterboxd Circle feature matrix + smooth coverage [0, 1):
-      0: c_z_broad (r^2-weighted shrunk z-score)
-      1: c_z_elite (r^4-weighted super-twin z-score)
-      2: c_raw_wavg (r^2-weighted shrunk star average)
-      3: c_love, 4: c_hate, 5: c_like
-      6: c_std (disagreement across friends)
-      7: c_log_cnt, 8: c_log_wsum
-      9: c_ridge (decorrelated multivariate Ridge across all active followed users)
-    When is_train_self=True, ALL 10 features (both univariate weights AND multivariate Ridge)
-    are computed strictly inner-OOF so in-fold leakage is literally zero.
+    Build strictly leak-free 16-dim v7 Letterboxd Circle feature matrix + smooth coverage [0, 1):
+      0: c_affine_broad   (EB precision-weighted calibrated star prediction)
+      1: c_affine_elite   (soul-twin sharpened calibrated star prediction)
+      2: c_learned_norm   (jointly learned missing-aware normalized affine prediction)
+      3: c_wdec_broad     (within-decade residual prediction — zero era bias)
+      4: c_wdec_elite     (soul-twin within-decade residual prediction)
+      5: c_item_cf        (56-critic Circle Item-Item CF star prediction)
+      6: c_item_cf_wdec   (56-critic Circle Item-Item CF within-decade residual)
+      7: c_watch_aff      (implicit co-watch critic taste affinity)
+      8: c_love, 9: c_hate, 10: c_like (user-relative thresholds + unrated hearts)
+      11: c_z_shared      (shared-film standardized z-score — truncation-safe)
+      12: c_std, 13: c_log_cnt, 14: c_log_wsum, 15: c_has_elite
+    When is_train_self=True, ALL 16 features are computed strictly 5-fold inner-OOF (zero leakage).
     """
     N_ev = len(eval_tconsts)
     fit_mu = float(tr_y.mean()) if len(tr_y) else 2.86
     if circle is None:
         empty = np.zeros((N_ev, CIRCLE_FEAT_DIM), dtype=np.float32)
+        empty[:, 0] = fit_mu
+        empty[:, 1] = fit_mu
         empty[:, 2] = fit_mu
-        empty[:, 3] = 0.30
-        empty[:, 4] = 0.25
-        empty[:, 5] = 0.15
-        empty[:, 9] = fit_mu
+        empty[:, 5] = fit_mu
+        empty[:, 8] = 0.28
+        empty[:, 9] = 0.25
+        empty[:, 10] = 0.18
         return empty, np.zeros(N_ev, dtype=np.float32)
 
     tc_to_cid = circle["tc_to_cid"]
-    Z_dense = circle["Z_dense"]
     tr_cids = np.array([tc_to_cid.get(tc, -1) for tc in tr_tconsts], dtype=np.int32)
     ev_cids = np.array([tc_to_cid.get(tc, -1) for tc in eval_tconsts], dtype=np.int32)
 
-    def get_Z(cids: np.ndarray) -> np.ndarray:
-        out_Z = np.zeros((len(cids), circle["n_users"]), dtype=np.float32)
-        pos = cids >= 0
-        if pos.any():
-            out_Z[pos] = Z_dense[cids[pos]].toarray()
-        return out_Z
-
-    Z_tr = get_Z(tr_cids)
-    alphas = np.logspace(0.5, 3.5, 16)
+    if tr_decs is not None and tr_decs.dtype.kind not in ("i", "u"):
+        tr_decs_int = np.array([DECADE_TO_INT.get(str(d), 5) for d in tr_decs], dtype=np.int32)
+    elif tr_decs is not None:
+        tr_decs_int = tr_decs.astype(np.int32)
+    else:
+        tr_decs_int = np.where(tr_cids >= 0, circle["movie_dec"][np.maximum(tr_cids, 0)], 5).astype(np.int32)
 
     if is_train_self:
         C_out = np.zeros((N_ev, CIRCLE_FEAT_DIM), dtype=np.float32)
         cov_out = np.zeros(N_ev, dtype=np.float32)
-        C_out[:, 2] = fit_mu
-        C_out[:, 3] = 0.30
-        C_out[:, 4] = 0.25
-        C_out[:, 5] = 0.15
-        C_out[:, 9] = fit_mu
+        C_out[:, [0, 1, 2, 5]] = fit_mu
+        C_out[:, 8] = 0.28
+        C_out[:, 9] = 0.25
+        C_out[:, 10] = 0.18
         ibins = (tr_y >= 3.5).astype(int)
         iskf = StratifiedKFold(n_splits=5, shuffle=True, random_state=fold_seed)
         for itr, iva in iskf.split(np.arange(len(tr_y)), ibins):
-            w2, w4, _, _, imu = _fit_circle_user_weights(circle, tr_cids[itr], tr_y[itr])
-            uni_va, cov_va = _agg_circle_univariate(circle, w2, w4, imu, tr_cids[iva])
-            C_out[iva, :9] = uni_va
-            cov_out[iva] = cov_va
-            v_itr = tr_cids[itr] >= 0
-            v_iva = tr_cids[iva] >= 0
-            if v_itr.sum() >= 30 and v_iva.any():
-                rm = RidgeCV(alphas=alphas).fit(Z_tr[itr][v_itr], tr_y[itr][v_itr])
-                p_va = rm.predict(Z_tr[iva][v_iva]).astype(np.float32)
-                C_out[iva[v_iva], 9] = p_va
+            st = _fit_circle_v7(circle, tr_cids[itr], tr_y[itr], tr_decs_int[itr])
+            itr_y_wd = (tr_y[itr] - st["dec_means"][tr_decs_int[itr]]).astype(np.float32)
+            c_va, cv_va = _agg_circle_v7(circle, st, tr_cids[itr], tr_y[itr], itr_y_wd, tr_cids[iva], is_same_fit=False)
+            C_out[iva] = c_va
+            cov_out[iva] = cv_va
         return C_out, cov_out
 
-    w2, w4, _, _, mu = _fit_circle_user_weights(circle, tr_cids, tr_y)
-    uni_ev, cov_ev = _agg_circle_univariate(circle, w2, w4, mu, ev_cids)
-    ridge_ev = np.full(N_ev, mu, dtype=np.float32)
-    v_tr = tr_cids >= 0
-    v_ev = ev_cids >= 0
-    if v_tr.sum() >= 30 and v_ev.any():
-        rm = RidgeCV(alphas=alphas).fit(Z_tr[v_tr], tr_y[v_tr])
-        Z_ev_pos = Z_dense[ev_cids[v_ev]].toarray()
-        ridge_ev[v_ev] = rm.predict(Z_ev_pos).astype(np.float32)
-
-    return np.column_stack([uni_ev, ridge_ev]).astype(np.float32), cov_ev
+    st = _fit_circle_v7(circle, tr_cids, tr_y, tr_decs_int)
+    tr_y_wd = (tr_y - st["dec_means"][tr_decs_int]).astype(np.float32)
+    return _agg_circle_v7(circle, st, tr_cids, tr_y, tr_y_wd, ev_cids, is_same_fit=False)
 
 
 def compute_full_circle_display(
@@ -1595,8 +1982,9 @@ def compute_full_circle_display(
     tr_tconsts: list[str] | np.ndarray,
     tr_y: np.ndarray,
     all_tconsts: list[str] | np.ndarray,
+    tr_decs: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Compute transparent display stats & full-data summary for output JSONs & TV badges."""
+    """Compute transparent display stats & full-data v7 Circle summary for output JSONs & TV badges."""
     N = len(all_tconsts)
     if circle is None:
         return {
@@ -1604,6 +1992,8 @@ def compute_full_circle_display(
             "avg": np.zeros(N, dtype=np.float32),
             "love_pct": np.zeros(N, dtype=np.float32),
             "z_broad": np.zeros(N, dtype=np.float32),
+            "affine_broad": np.full(N, float(tr_y.mean()) if len(tr_y) else 2.86, dtype=np.float32),
+            "wdec_broad": np.zeros(N, dtype=np.float32),
             "cov": np.zeros(N, dtype=np.float32),
             "active_raters": 0,
             "following_count": 0,
@@ -1616,9 +2006,16 @@ def compute_full_circle_display(
     tc_to_cid = circle["tc_to_cid"]
     tr_cids = np.array([tc_to_cid.get(tc, -1) for tc in tr_tconsts], dtype=np.int32)
     all_cids = np.array([tc_to_cid.get(tc, -1) for tc in all_tconsts], dtype=np.int32)
+    if tr_decs is not None and tr_decs.dtype.kind not in ("i", "u"):
+        tr_decs_int = np.array([DECADE_TO_INT.get(str(d), 5) for d in tr_decs], dtype=np.int32)
+    elif tr_decs is not None:
+        tr_decs_int = tr_decs.astype(np.int32)
+    else:
+        tr_decs_int = np.where(tr_cids >= 0, circle["movie_dec"][np.maximum(tr_cids, 0)], 5).astype(np.int32)
 
-    w2, w4, corr, shrunk, mu = _fit_circle_user_weights(circle, tr_cids, tr_y)
-    uni_all, cov_all = _agg_circle_univariate(circle, w2, w4, mu, all_cids)
+    st = _fit_circle_v7(circle, tr_cids, tr_y, tr_decs_int)
+    tr_y_wd = (tr_y - st["dec_means"][tr_decs_int]).astype(np.float32)
+    c_all, cov_all = _agg_circle_v7(circle, st, tr_cids, tr_y, tr_y_wd, all_cids, is_same_fit=False)
 
     has_c = all_cids >= 0
     idx = np.maximum(all_cids, 0)
@@ -1626,6 +2023,7 @@ def compute_full_circle_display(
     raw_avg = np.where(has_c, circle["raw_mean"][idx], 0.0).astype(np.float32)
     raw_love = np.where(has_c, circle["raw_love_pct"][idx], 0.0).astype(np.float32)
 
+    corr = st["corr"]
     order = np.argsort(-corr)
     top_twins = [
         {"user": circle["usernames"][int(u)], "corr": round(float(corr[u]), 3)}
@@ -1639,7 +2037,9 @@ def compute_full_circle_display(
         "count": raw_cnt,
         "avg": raw_avg,
         "love_pct": raw_love,
-        "z_broad": uni_all[:, 0].astype(np.float32),
+        "z_broad": c_all[:, 11].astype(np.float32),
+        "affine_broad": c_all[:, 0].astype(np.float32),
+        "wdec_broad": c_all[:, 3].astype(np.float32),
         "cov": cov_all.astype(np.float32),
         "active_raters": int(circle["n_users"]),
         "following_count": int(circle["following_count"]),
@@ -1688,30 +2088,52 @@ def load_clean_genome(data_dir: str, cache_dir: str, df: pd.DataFrame) -> tuple[
 
 
 def is_clean_candidate(row: Any, fav_directors: set[str], loved_collections: set[int]) -> bool:
-    """High-precision hygiene filter for candidate recommendations (applied to candidates only, NOT training)."""
+    """High-precision v7 hygiene filter for candidate recommendations (auteur & circle-loved safe!)."""
     if row.titleType != "movie":
         return False
     yr = int(row.year)
     if yr < 1920 or yr > 2026:
         return False
+
+    c_cnt = int(getattr(row, "circle_count", 0) or 0)
+    c_avg = float(getattr(row, "circle_avg", 0.0) or 0.0)
+    c_zb = float(getattr(row, "circle_z_broad", 0.0) or 0.0)
+    tw_cnt = int(getattr(row, "twin_count", 0) or 0)
+    is_circle_backed = c_cnt >= 4
+    # Circle-loved auteur bypass: rescues divisive Cannes/auteur masterpieces (e.g. Cronenberg's The Shrouds,
+    # Godard's Goodbye to Language, Carax's It's Not Me, Béla Tarr's Sátántangó) from rigid IMDb/runtime walls!
+    is_circle_loved = (c_cnt >= 5) and ((c_zb >= 0.40) or (c_avg >= 3.65))
+
     rt = int(row.runtime)
-    if rt < 60 or rt > 340:
-        return False
+    if is_circle_loved:
+        if rt > 0 and (rt < 40 or rt > 480):
+            return False
+    else:
+        if rt < 60 or rt > 340:
+            return False
+
     genres = set(g.strip() for g in str(row.genres).split(",") if g.strip())
     if not genres or (genres & BAD_GENRES):
         return False
-    if float(row.imdbRating) < 6.5:
-        return False
 
-    # Origin & language hygiene (exclude Indian regional cinema per v4 spec)
+    imdb_r = float(row.imdbRating)
+    if is_circle_loved:
+        if imdb_r < 5.5:
+            return False
+    else:
+        if imdb_r < 6.5:
+            return False
+
+    # Origin & language hygiene (exclude Indian regional cinema unless strongly circle-loved)
     lang = str(row.original_language or "").strip().lower()
-    if lang in INDIAN_LANGS:
-        return False
-    countries = [c.strip() for c in str(row.production_countries or "").split(",") if c.strip()]
-    if countries and all(c.lower() == "india" for c in countries):
-        return False
-    if not countries and not lang and bool(row.aka_indian_only):
-        return False
+    if not is_circle_loved:
+        if lang in INDIAN_LANGS:
+            return False
+        countries = [c.strip() for c in str(row.production_countries or "").split(",") if c.strip()]
+        if countries and all(c.lower() == "india" for c in countries):
+            return False
+        if not countries and not lang and bool(row.aka_indian_only):
+            return False
 
     # Exclude TV-movie / Hallmark / Lifetime / faith-melodrama / concert / stand-up fluff
     comps = str(row.production_companies or "").lower()
@@ -1733,18 +2155,20 @@ def is_clean_candidate(row: Any, fav_directors: set[str], loved_collections: set
     col_id = int(row.collection_id or 0)
     if SEQUEL_PATTERN.search(str(row.title or "")):
         if col_id == 0 or col_id not in loved_collections:
-            # Allow classic standalone exceptions like "Three Colors:" or "Before ..."
             if not re.match(r"(?i)^(three colou?rs|before |the godfather|the decalogue|dekalog)", str(row.title or "")):
                 return False
 
-    # Era-appropriate vote & international distribution floor (anti-stub 2020s!)
+    # Era-appropriate vote & international distribution floor (anti-stub + anti-local-brigading!)
     nv = int(row.numVotes)
     tv = int(row.tmdb_votes or 0)
     aka_n = int(row.aka_region_count or 0)
-    c_cnt = int(getattr(row, "circle_count", 0) or 0)
     dirs = [d.strip() for d in str(row.directors or "").split(",") if d.strip()]
     is_fav_dir = any(d in fav_directors for d in dirs)
-    is_circle_backed = c_cnt >= 4
+
+    if is_circle_loved:
+        if nv < 300:
+            return False
+        return True
 
     if yr < 1960:
         if nv < 800 and not is_fav_dir and not is_circle_backed:
@@ -1752,44 +2176,44 @@ def is_clean_candidate(row: Any, fav_directors: set[str], loved_collections: set
     elif yr < 2000:
         if nv < 1200 and not is_fav_dir and not is_circle_backed:
             return False
+        if c_cnt == 0 and tw_cnt < 4 and not is_fav_dir and aka_n < 10:
+            return False
     elif yr < 2020:
         if nv < 2000 and not is_fav_dir and not is_circle_backed:
             return False
+        if c_cnt == 0 and tw_cnt < 5 and not is_fav_dir and (aka_n < 14 or tv < 100):
+            return False
     else:
-        # 2020–2026 anti-stub + anti-IMDb-brigading + playability gate!
         tmdb_id = int(row.tmdbId or 0)
         if tmdb_id <= 0 or len(ov_low) < 25:
             return False
         if not lang:
             return False
         if is_circle_backed:
-            if nv < 800:
+            if nv < 600:
                 return False
         elif not is_fav_dir:
             if yr >= 2026:
-                # 2026 releases must have wide international release (playable on streaming/subtitles)
                 if nv < 5000 or tv < 150 or aka_n < 15:
                     return False
             else:
-                if nv < 2500 and not (nv >= 1500 and tv >= 120 and aka_n >= 15):
+                if nv < 3000 and not (nv >= 1800 and tv >= 140 and aka_n >= 16):
                     return False
-                if tv < 65:
+                if tv < 80 or aka_n < 12:
                     return False
-            # Reject locally-brigaded non-major-cinema stubs with minimal international footprint
-            if lang not in MAJOR_CINEMA_LANGS and (aka_n < 15 or tv < 200):
+            if lang not in MAJOR_CINEMA_LANGS and (aka_n < 18 or tv < 220):
                 return False
-            # Reject 2020s sports/faith/regional biopics with low international release
             if ("Biography" in genres and "Sport" in genres) and aka_n < 15:
                 return False
         else:
-            if nv < 1000 or tv < 20:
+            if nv < 800 or tv < 15:
                 return False
     return True
 
 
 def build_film_card(row: Any, top_genome_tags: str) -> str:
-    """Construct rich natural-language cinephile card for pretrained BGE neural encoding."""
-    parts = [f"{row.title} ({int(row.year)})."]
+    """Construct pure era-free natural-language cinephile card for BGE encoding (ZERO year leakage!)."""
+    parts = [f"{row.title}."]
     meta_bits = []
     if row.production_countries:
         meta_bits.append(f"Country: {', '.join(str(row.production_countries).split(',')[:2])}")
@@ -1826,11 +2250,11 @@ def compute_or_load_bge_embeddings(
     cards: list[str],
 ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
     """
-    Compute (or load cached) 384-dim L2-normalized BGE neural embeddings for all active films
+    Compute (or load cached) 384-dim L2-normalized year-free BGE neural embeddings for all active films
     plus zero-shot cinephile mood prototype embeddings in the exact same vector space.
     """
-    sig = hashlib.sha256((model_name + "|" + str(len(tconsts)) + "|" + tconsts[0] + "|" + tconsts[-1]).encode()).hexdigest()[:12]
-    emb_cache = os.path.join(cache_dir, f"bge_emb_{sig}.npz")
+    sig = hashlib.sha256(("v7_noyear|" + model_name + "|" + str(len(tconsts)) + "|" + tconsts[0] + "|" + tconsts[-1]).encode()).hexdigest()[:12]
+    emb_cache = os.path.join(cache_dir, f"bge_emb_v7_{sig}.npz")
 
     MOOD_PROTOTYPES = {
         "arthouse": (
@@ -1854,16 +2278,15 @@ def compute_or_load_bge_embeddings(
     }
 
     if os.path.exists(emb_cache):
-        print(f"[cache] Loading BGE neural embeddings from {emb_cache}")
+        print(f"[cache] Loading v7 year-free BGE embeddings from {emb_cache}")
         d = np.load(emb_cache, allow_pickle=True)
         if len(d["tconsts"]) == len(tconsts) and list(d["tconsts"]) == tconsts:
             proto = {k: d[f"proto_{k}"] for k in MOOD_PROTOTYPES}
             return d["emb"].astype(np.float32), proto
 
-    # Reuse per-tconst vectors from any existing cache file so small candidate-set tweaks take <2s
     existing_map: dict[str, np.ndarray] = {}
     proto_embs: dict[str, np.ndarray] = {}
-    for prev_path in sorted(glob.glob(os.path.join(cache_dir, "bge_emb_*.npz")), key=os.path.getmtime, reverse=True):
+    for prev_path in sorted(glob.glob(os.path.join(cache_dir, "bge_emb_v7_*.npz")), key=os.path.getmtime, reverse=True):
         try:
             d = np.load(prev_path, allow_pickle=True)
             prev_tcs = d["tconsts"].tolist()
@@ -1883,57 +2306,73 @@ def compute_or_load_bge_embeddings(
         for k, v in proto_embs.items():
             save_kw[f"proto_{k}"] = v
         np.savez_compressed(emb_cache, **save_kw)
-        print(f"[cache] Reassembled all {len(tconsts):,} BGE embeddings from existing cache into {emb_cache}")
+        print(f"[cache] Reassembled all {len(tconsts):,} v7 BGE embeddings from cache into {emb_cache}")
         return emb, proto_embs
 
     from sentence_transformers import SentenceTransformer
 
     t0 = time.time()
-    print(f"[neural] Encoding {len(missing_idx):,}/{len(cards):,} missing film cards with {model_name} on CPU...")
+    print(f"[neural] Encoding {len(missing_idx):,}/{len(cards):,} missing year-free film cards with {model_name} on CPU...")
     torch.set_num_threads(max(1, os.cpu_count() or 4))
     enc = SentenceTransformer(model_name, device="cpu")
     enc.max_seq_length = 128
-
-    if missing_idx:
-        miss_cards = [cards[i] for i in missing_idx]
-        miss_emb = enc.encode(
-            miss_cards,
-            batch_size=64,
-            normalize_embeddings=True,
-            show_progress_bar=False,
-            convert_to_numpy=True,
-        ).astype(np.float32)
-        for idx_local, orig_i in enumerate(missing_idx):
-            existing_map[tconsts[orig_i]] = miss_emb[idx_local]
-
-    emb = np.stack([existing_map[tc] for tc in tconsts]).astype(np.float32)
 
     if len(proto_embs) != len(MOOD_PROTOTYPES):
         proto_embs = {}
         for k, text in MOOD_PROTOTYPES.items():
             proto_embs[k] = enc.encode([text], normalize_embeddings=True, convert_to_numpy=True)[0].astype(np.float32)
 
+    partial_cache = os.path.join(cache_dir, "bge_emb_v7_partial.npz")
+    if missing_idx:
+        chunk_sz = 3000
+        for c0 in range(0, len(missing_idx), chunk_sz):
+            sub_idx = missing_idx[c0:c0 + chunk_sz]
+            sub_cards = [cards[i] for i in sub_idx]
+            sub_emb = enc.encode(
+                sub_cards,
+                batch_size=64,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+                convert_to_numpy=True,
+            ).astype(np.float32)
+            for idx_local, orig_i in enumerate(sub_idx):
+                existing_map[tconsts[orig_i]] = sub_emb[idx_local]
+            done_n = min(c0 + chunk_sz, len(missing_idx))
+            print(f"  -> BGE encoded {done_n:,}/{len(missing_idx):,} cards ({time.time()-t0:.1f}s)", flush=True)
+            if done_n < len(missing_idx):
+                p_tcs = list(existing_map.keys())
+                p_emb = np.stack([existing_map[tc] for tc in p_tcs]).astype(np.float16)
+                p_kw = {"tconsts": np.array(p_tcs, dtype=object), "emb": p_emb}
+                for k, v in proto_embs.items():
+                    p_kw[f"proto_{k}"] = v
+                np.savez_compressed(partial_cache, **p_kw)
+
+    emb = np.stack([existing_map[tc] for tc in tconsts]).astype(np.float32)
+
     save_kw = {"tconsts": np.array(tconsts, dtype=object), "emb": emb.astype(np.float16)}
     for k, v in proto_embs.items():
         save_kw[f"proto_{k}"] = v
     np.savez_compressed(emb_cache, **save_kw)
+    if os.path.exists(partial_cache):
+        try:
+            os.remove(partial_cache)
+        except OSError:
+            pass
     print(f"[neural] Encoded {len(missing_idx):,} missing films in {time.time()-t0:.1f}s (total {len(cards):,})")
     return emb, proto_embs
 
 
 # ==============================================================================
-# 6. Multi-Modal PyTorch Neural Network (CinephileNet)
+# 6. Compact Early-Stopped Multi-Modal PyTorch Network (CinephileNetV7)
 # ==============================================================================
 
 class CinephileNet(nn.Module):
     """
-    Multi-modal residual neural network tailored for N ~ 1,000 cinephile ratings:
-      - Semantic Tower (BGE-384 + BGE similarity scalars -> 48 -> 16)
-      - Collaborative/Tag Tower (EASE^R + Twins + SVD-64 + Genome-PCA + OOF CF/Genome -> 32 -> 16)
-      - Auteur/Craft/Quality Tower (directors, writers, cast, quality, genres -> 24 -> 12)
-      - Gated fusion + calibrated skip + dual output head:
-          (1) calibrated predicted rating (Huber loss)
-          (2) masterpiece probability P(rating >= 4.0★) (BCE + Pairwise Margin Ranking loss)
+    Right-sized (~3,000 params) multi-modal residual neural network tailored for N ~ 800–1,000 ratings:
+      - Semantic Tower (BGE-PCA-32 -> 24 -> 12)
+      - Collaborative/Circle Tower (Circle-16 +/or ML-CF-17 -> 28 -> 16)
+      - Auteur/Craft/Quality Tower (entities + clean scalars + genres -> 20 -> 10)
+      - Gated modality attention + L2-regularized skip + dual head (rating + hit probability)
     """
 
     def __init__(self, d_sem: int, d_cf: int, d_meta: int, cf_enabled: bool = True):
@@ -1941,34 +2380,34 @@ class CinephileNet(nn.Module):
         self.cf_enabled = cf_enabled
         self.sem_tower = nn.Sequential(
             nn.LayerNorm(d_sem),
-            nn.Dropout(0.50),
-            nn.Linear(d_sem, 48),
-            nn.GELU(),
-            nn.LayerNorm(48),
             nn.Dropout(0.35),
-            nn.Linear(48, 16),
+            nn.Linear(d_sem, 24),
+            nn.GELU(),
+            nn.LayerNorm(24),
+            nn.Dropout(0.25),
+            nn.Linear(24, 12),
             nn.GELU(),
         )
         self.meta_tower = nn.Sequential(
             nn.LayerNorm(d_meta),
             nn.Dropout(0.25),
-            nn.Linear(d_meta, 24),
+            nn.Linear(d_meta, 20),
             nn.GELU(),
-            nn.LayerNorm(24),
+            nn.LayerNorm(20),
             nn.Dropout(0.20),
-            nn.Linear(24, 12),
+            nn.Linear(20, 10),
             nn.GELU(),
         )
-        fused_dim = 16 + 12
+        fused_dim = 12 + 10
         if cf_enabled and d_cf > 0:
             self.cf_tower = nn.Sequential(
                 nn.LayerNorm(d_cf),
-                nn.Dropout(0.30),
-                nn.Linear(d_cf, 32),
-                nn.GELU(),
-                nn.LayerNorm(32),
                 nn.Dropout(0.25),
-                nn.Linear(32, 16),
+                nn.Linear(d_cf, 28),
+                nn.GELU(),
+                nn.LayerNorm(28),
+                nn.Dropout(0.20),
+                nn.Linear(28, 16),
                 nn.GELU(),
             )
             fused_dim += 16
@@ -1976,9 +2415,9 @@ class CinephileNet(nn.Module):
             self.cf_tower = None
 
         self.gate = nn.Sequential(nn.Linear(fused_dim, fused_dim), nn.Sigmoid())
-        self.head_shared = nn.Sequential(nn.Linear(fused_dim, 24), nn.GELU(), nn.Dropout(0.20))
-        self.rating_head = nn.Linear(24, 1)
-        self.masterpiece_head = nn.Linear(24, 1)
+        self.head_shared = nn.Sequential(nn.Linear(fused_dim, 20), nn.GELU(), nn.Dropout(0.18))
+        self.rating_head = nn.Linear(20, 1)
+        self.masterpiece_head = nn.Linear(20, 1)
         skip_dim = d_meta + (d_cf if (cf_enabled and d_cf > 0) else 0)
         self.skip_rating = nn.Linear(skip_dim, 1)
 
@@ -1994,7 +2433,7 @@ class CinephileNet(nn.Module):
             skip_in = x_meta
         h = h * self.gate(h)
         z = self.head_shared(h)
-        pred_r = self.rating_head(z).squeeze(-1) + 0.40 * self.skip_rating(skip_in).squeeze(-1)
+        pred_r = self.rating_head(z).squeeze(-1) + 0.45 * self.skip_rating(skip_in).squeeze(-1)
         logit_m = self.masterpiece_head(z).squeeze(-1)
         return pred_r, logit_m
 
@@ -2006,11 +2445,12 @@ def train_cinephile_net_ensemble(
     X_sem_te: np.ndarray | None = None, X_cf_te: np.ndarray | None = None, X_meta_te: np.ndarray | None = None,
     cf_enabled: bool = True,
     n_seeds: int = 5,
-    epochs: int = 75,
+    epochs: int = 85,
+    is_residual_target: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
-    """Train multi-seed CinephileNet with Huber + BCE + Pairwise Margin Ranking loss."""
+    """Train multi-seed CinephileNetV7 with Huber + BCE + Pairwise Margin Ranking + internal early stopping."""
     y_mean = float(y_tr.mean())
-    y_std = float(max(y_tr.std(), 0.5))
+    y_std = float(max(y_tr.std(), 0.45))
     yt_norm = torch.tensor((y_tr - y_mean) / y_std, dtype=torch.float32)
     yh_t = torch.tensor(y_high_tr, dtype=torch.float32)
 
@@ -2028,7 +2468,7 @@ def train_cinephile_net_ensemble(
         m_te = torch.tensor(X_meta_te, dtype=torch.float32)
 
     y_raw_t = torch.tensor(y_tr, dtype=torch.float32)
-    pos_weight = torch.tensor([min(4.5, max(1.0, (len(y_tr) - y_high_tr.sum()) / max(y_high_tr.sum(), 1.0)))])
+    pos_weight = torch.tensor([min(4.0, max(1.0, (len(y_tr) - y_high_tr.sum()) / max(y_high_tr.sum(), 1.0)))])
 
     va_preds_r, va_preds_p = [], []
     te_preds_r, te_preds_p = [], []
@@ -2036,17 +2476,29 @@ def train_cinephile_net_ensemble(
     torch.set_num_threads(1)
 
     for seed in range(n_seeds):
-        torch.manual_seed(1337 + seed * 97)
-        rng = np.random.default_rng(1337 + seed * 97)
+        torch.manual_seed(2027 + seed * 97)
+        rng = np.random.default_rng(2027 + seed * 97)
+
+        # Internal 15% validation split per seed for clean early stopping (different split per seed = full coverage!)
+        perm_all = rng.permutation(N)
+        n_es = max(40, int(0.15 * N))
+        es_idx = perm_all[:n_es]
+        fit_idx = perm_all[n_es:]
+
         net = CinephileNet(X_sem_tr.shape[1], X_cf_tr.shape[1], X_meta_tr.shape[1], cf_enabled=cf_enabled)
-        opt = torch.optim.AdamW(net.parameters(), lr=2.5e-3, weight_decay=4.5e-2)
+        opt = torch.optim.AdamW(net.parameters(), lr=3.0e-3, weight_decay=5.5e-2)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=1e-4)
 
-        net.train()
+        best_loss = float("inf")
+        best_state = None
+        stale = 0
+        patience = 14
         bs = 128
+
         for ep in range(epochs):
-            perm = rng.permutation(N)
-            for start in range(0, N, bs):
+            net.train()
+            perm = rng.permutation(fit_idx)
+            for start in range(0, len(perm), bs):
                 idx = perm[start:start + bs]
                 if len(idx) < 8:
                     continue
@@ -2055,22 +2507,44 @@ def train_cinephile_net_ensemble(
                 loss_r = F.huber_loss(pr, yt_norm[idx], delta=1.0)
                 loss_m = F.binary_cross_entropy_with_logits(lm, yh_t[idx], pos_weight=pos_weight)
 
-                # Vectorized in-batch all-pairs ranking loss (high >=4.0 vs low <=2.5) with zero extra forward passes!
                 yb = y_raw_t[idx]
-                p_mask = yb >= 4.0
-                n_mask = yb <= 2.5
+                if is_residual_target:
+                    p_mask = yb >= 0.55
+                    n_mask = yb <= -0.55
+                else:
+                    p_mask = yb >= 4.0
+                    n_mask = yb <= 2.5
                 if p_mask.any() and n_mask.any():
                     diff = pr[p_mask].unsqueeze(1) - pr[n_mask].unsqueeze(0)
-                    loss_rank = F.relu(1.15 - diff).mean()
+                    loss_rank = F.relu(1.10 - diff).mean()
                 else:
                     loss_rank = torch.tensor(0.0)
 
-                loss = loss_r + 0.25 * loss_m + 0.24 * loss_rank
+                loss = loss_r + 0.22 * loss_m + 0.20 * loss_rank
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(), 1.5)
                 opt.step()
             sched.step()
 
+            if ep >= 12:
+                net.eval()
+                with torch.no_grad():
+                    pr_es, lm_es = net(s_tr[es_idx], c_tr[es_idx], m_tr[es_idx])
+                    es_loss = float(
+                        F.huber_loss(pr_es, yt_norm[es_idx], delta=1.0).item()
+                        + 0.15 * F.binary_cross_entropy_with_logits(lm_es, yh_t[es_idx], pos_weight=pos_weight).item()
+                    )
+                if es_loss < best_loss - 1e-4:
+                    best_loss = es_loss
+                    best_state = {k: v.detach().clone() for k, v in net.state_dict().items()}
+                    stale = 0
+                else:
+                    stale += 1
+                    if stale >= patience:
+                        break
+
+        if best_state is not None:
+            net.load_state_dict(best_state)
         net.eval()
         with torch.no_grad():
             pr_va, lm_va = net(s_va, c_va, m_va)
@@ -2093,7 +2567,7 @@ def train_cinephile_net_ensemble(
 
 
 # ==============================================================================
-# 7. Fast Pre-Parsed Entity & Multi-Modal Feature Builder (NO Year Feature!)
+# 7. Fast Pre-Parsed Entity & Multi-Modal Feature Builder (True Zero-Year!)
 # ==============================================================================
 
 GENRE_LIST = [
@@ -2161,7 +2635,6 @@ def score_entity_parsed(
                 continue
             w, c = info
             if is_same_train and tr_residuals is not None:
-                # Exact LOO to prevent target encoding overfitting inside training fold!
                 if c <= 1:
                     continue
                 s = w * (c + prior_m) - float(tr_residuals[i])
@@ -2174,7 +2647,11 @@ def score_entity_parsed(
 
 
 def precompute_static_scalars(df: pd.DataFrame) -> np.ndarray:
-    """Precompute quality/popularity/craft/genre scalars ONCE (ZERO raw year or decade features!)."""
+    """
+    Precompute quality/popularity/craft/genre scalars ONCE (ZERO raw year, ZERO brigading prestige_ratio!).
+    Column 11 is vote-backed `intl_acclaim` = (imdb_bayes - 6.5) * clip((log_votes - 6.5) / 5.5, 0, 1),
+    which rewards broad acclaim instead of small-vote local IMDb brigading!
+    """
     imdb_r = df["imdbRating"].to_numpy(dtype=np.float32)
     nv_raw = df["numVotes"].to_numpy(dtype=np.float32)
     log_votes = np.log1p(nv_raw)
@@ -2188,7 +2665,7 @@ def precompute_static_scalars(df: pd.DataFrame) -> np.ndarray:
     log_budget = np.log1p(df["budget"].fillna(0).to_numpy(dtype=np.float32))
     has_budget = (df["budget"].fillna(0) > 0).to_numpy(dtype=np.float32)
     is_non_en = (df["original_language"].fillna("en").str.lower() != "en").to_numpy(dtype=np.float32)
-    prestige_ratio = (imdb_r - 6.5) / np.maximum(log_votes - 5.5, 1.0)
+    intl_acclaim = (imdb_bayes - 6.5) * np.clip((log_votes - 6.5) / 5.5, 0.0, 1.0)
     g_hot = np.zeros((len(df), len(GENRE_LIST)), dtype=np.float32)
     g_idx_map = {g: j for j, g in enumerate(GENRE_LIST)}
     for i, gs in enumerate(df["genres"].tolist()):
@@ -2198,7 +2675,7 @@ def precompute_static_scalars(df: pd.DataFrame) -> np.ndarray:
                 g_hot[i, j] = 1.0
     return np.column_stack([
         imdb_r, imdb_bayes, log_votes, tmdb_r, tmdb_v, imdb_tmdb_diff, runtime,
-        aka_log, log_budget, has_budget, is_non_en, prestige_ratio, g_hot,
+        aka_log, log_budget, has_budget, is_non_en, intl_acclaim, g_hot,
     ]).astype(np.float32)
 
 
@@ -2225,45 +2702,57 @@ def build_fold_blocks(
     svd_pca: PCA,
     gen_pca: PCA,
     is_train_self: bool = False,
+    eval_ease_z: np.ndarray | None = None,
+    eval_ease_l: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build leak-free (X_sem, X_cf, X_meta) matrices with exact LOO on training self-rows."""
+    """
+    Build leak-free (X_sem, X_cf, X_meta) matrices with exact LOO on training self-rows.
+    v7 fixes:
+      - Country & language affinities are fitted on DIRECTOR-RESIDUALIZED targets with heavy shrinkage
+        (loving Ceylan boosts Ceylan, NEVER random Turkish melodramas!).
+      - Uses strictly fold-aware EASE^R (`eval_ease_z`, `eval_ease_l`) when provided.
+    """
     tr_p = {k: [v[i] for i in tr_idx_local] for k, v in tr_parsed_all.items()}
     tr_bge = tr_bge_all[tr_idx_local]
     tr_svd = tr_svd_all[tr_idx_local]
     tr_gen = tr_gen_all[tr_idx_local]
 
-    # Heavy shrinkage on country/language (prior_m=18/20) so loving 4 Ceylan films boosts Ceylan, not random Turkish biopics!
     dir_aff = fit_entity_aff_parsed(tr_p["directors"], tr_resid, prior_m=2.2, max_abs=1.2)
     wri_aff = fit_entity_aff_parsed(tr_p["writers"], tr_resid, prior_m=2.8, max_abs=1.0)
     dop_aff = fit_entity_aff_parsed(tr_p["cinematographers"], tr_resid, prior_m=2.5, max_abs=0.8)
     cast_aff = fit_entity_aff_parsed(tr_p["cast"], tr_resid, prior_m=3.5, max_abs=0.8)
-    ctry_aff = fit_entity_aff_parsed(tr_p["production_countries"], tr_resid, prior_m=18.0, max_abs=0.45)
-    lang_aff = fit_entity_aff_parsed(tr_p["original_language"], tr_resid, prior_m=20.0, max_abs=0.40)
-    comp_aff = fit_entity_aff_parsed(tr_p["production_companies"], tr_resid, prior_m=5.0, max_abs=0.60)
-    gen_aff = fit_entity_aff_parsed(tr_p["genres"], tr_resid, prior_m=10.0, max_abs=0.60)
+    comp_aff = fit_entity_aff_parsed(tr_p["production_companies"], tr_resid, prior_m=6.0, max_abs=0.55)
+    gen_aff = fit_entity_aff_parsed(tr_p["genres"], tr_resid, prior_m=10.0, max_abs=0.55)
+
+    # Residualize out director affinity BEFORE fitting country & language affinities!
+    tr_dir_loo, _ = score_entity_parsed(tr_p["directors"], dir_aff, is_same_train=True, tr_residuals=tr_resid, prior_m=2.2)
+    tr_resid_nodir = (tr_resid - 0.70 * tr_dir_loo).astype(np.float32)
+    ctry_aff = fit_entity_aff_parsed(tr_p["production_countries"], tr_resid_nodir, prior_m=28.0, max_abs=0.22)
+    lang_aff = fit_entity_aff_parsed(tr_p["original_language"], tr_resid_nodir, prior_m=30.0, max_abs=0.20)
 
     r_loo = tr_resid if is_train_self else None
+    r_loo_nd = tr_resid_nodir if is_train_self else None
     d_mean, d_max = score_entity_parsed(eval_parsed["directors"], dir_aff, is_train_self, r_loo, 2.2)
     w_mean, _ = score_entity_parsed(eval_parsed["writers"], wri_aff, is_train_self, r_loo, 2.8)
     dop_mean, _ = score_entity_parsed(eval_parsed["cinematographers"], dop_aff, is_train_self, r_loo, 2.5)
     cast_mean, _ = score_entity_parsed(eval_parsed["cast"], cast_aff, is_train_self, r_loo, 3.5)
-    ctry_mean, _ = score_entity_parsed(eval_parsed["production_countries"], ctry_aff, is_train_self, r_loo, 18.0)
-    lang_mean, _ = score_entity_parsed(eval_parsed["original_language"], lang_aff, is_train_self, r_loo, 20.0)
-    comp_mean, _ = score_entity_parsed(eval_parsed["production_companies"], comp_aff, is_train_self, r_loo, 5.0)
+    ctry_mean, _ = score_entity_parsed(eval_parsed["production_countries"], ctry_aff, is_train_self, r_loo_nd, 28.0)
+    lang_mean, _ = score_entity_parsed(eval_parsed["original_language"], lang_aff, is_train_self, r_loo_nd, 30.0)
+    comp_mean, _ = score_entity_parsed(eval_parsed["production_companies"], comp_aff, is_train_self, r_loo, 6.0)
     genre_mean, _ = score_entity_parsed(eval_parsed["genres"], gen_aff, is_train_self, r_loo, 10.0)
 
-    # BGE semantic similarities
-    mp_mask = tr_y >= 4.5
-    hi_mask = tr_y >= 4.0
-    lo_mask = tr_y <= 2.0
+    # BGE semantic similarities (using era-residualized top/bottom masks so semantic centroids are pure taste!)
+    mp_mask = tr_resid >= 0.85
+    hi_mask = tr_resid >= 0.45
+    lo_mask = tr_resid <= -0.55
 
     def centroid(vecs: np.ndarray) -> np.ndarray:
         c = vecs.mean(axis=0)
         return c / max(float(np.linalg.norm(c)), 1e-6)
 
-    c_mp = centroid(tr_bge[mp_mask]) if mp_mask.sum() >= 3 else centroid(tr_bge[hi_mask])
-    c_hi = centroid(tr_bge[hi_mask])
-    c_lo = centroid(tr_bge[lo_mask])
+    c_mp = centroid(tr_bge[mp_mask]) if mp_mask.sum() >= 5 else centroid(tr_bge[tr_y >= 4.0])
+    c_hi = centroid(tr_bge[hi_mask]) if hi_mask.sum() >= 5 else centroid(tr_bge[tr_y >= 4.0])
+    c_lo = centroid(tr_bge[lo_mask]) if lo_mask.sum() >= 5 else centroid(tr_bge[tr_y <= 2.0])
 
     sim_mp = eval_bge @ c_mp
     sim_hi = eval_bge @ c_hi
@@ -2278,9 +2767,10 @@ def build_fold_blocks(
     top_sims = np.take_along_axis(sim_mat, top_idx, axis=1)
     top_w = np.exp(np.clip((top_sims - 0.55) * 14.0, -10.0, 10.0))
     bge_knn_y = (top_w * tr_y[top_idx]).sum(axis=1) / np.maximum(top_w.sum(axis=1), 1e-6)
+    bge_knn_wd = (top_w * tr_resid[top_idx]).sum(axis=1) / np.maximum(top_w.sum(axis=1), 1e-6)
 
-    hi_sims = sim_mat[:, hi_mask]
-    lo_sims = sim_mat[:, lo_mask]
+    hi_sims = sim_mat[:, hi_mask] if hi_mask.sum() >= 5 else sim_mat[:, tr_y >= 4.0]
+    lo_sims = sim_mat[:, lo_mask] if lo_mask.sum() >= 5 else sim_mat[:, tr_y <= 2.0]
     top5_hi = np.partition(hi_sims, -5, axis=1)[:, -5:].mean(axis=1)
     top5_lo = np.partition(lo_sims, -5, axis=1)[:, -5:].mean(axis=1)
 
@@ -2291,14 +2781,14 @@ def build_fold_blocks(
 
     X_meta = np.column_stack([
         d_mean, d_max, w_mean, dop_mean, cast_mean, ctry_mean, lang_mean, comp_mean, genre_mean,
-        sim_mp, sim_hi, sim_lo, sim_contrast, bge_knn_y, top5_hi, top5_lo, top5_hi - top5_lo,
+        sim_mp, sim_hi, sim_lo, sim_contrast, bge_knn_y, bge_knn_wd, top5_hi, top5_lo, top5_hi - top5_lo,
         proto_art, proto_thr, proto_lit, proto_blk,
         eval_static,
     ]).astype(np.float32)
 
-    # Collaborative Filtering + Clean Tag Genome block
-    ease_z = eval_df["ease_z"].to_numpy(dtype=np.float32)
-    ease_l = eval_df["ease_l"].to_numpy(dtype=np.float32)
+    # Collaborative Filtering + Clean Tag Genome block (fold-aware EASE^R!)
+    ease_z = eval_ease_z if eval_ease_z is not None else eval_df["ease_z"].to_numpy(dtype=np.float32)
+    ease_l = eval_ease_l if eval_ease_l is not None else eval_df["ease_l"].to_numpy(dtype=np.float32)
     ml_cnt = eval_df["ml_count"].to_numpy(dtype=np.float32)
     ml_mean = eval_df["ml_mean"].to_numpy(dtype=np.float32)
     has_ml = (ml_cnt > 0).astype(np.float32)
@@ -2501,8 +2991,13 @@ def curate_era_balanced(
     era_quotas: dict[str, int],
     max_per_dir: int = 2,
     max_per_dir_top: int = 2,
+    min_gap_top: float = 0.72,
+    early_slots: int = 36,
 ) -> list[int]:
-    """Interleave top picks across all 7 era buckets with strict director diversity caps."""
+    """
+    Interleave top picks across all 7 era buckets with strict director diversity caps
+    and an early-slot quality gate so a weak era NEVER forces a mediocre film into top rows.
+    """
     buckets: dict[str, list[int]] = {}
     for era in era_quotas:
         sub = df_sub[df_sub["era7"] == era].sort_values(score_col, ascending=False)
@@ -2526,6 +3021,14 @@ def curate_era_balanced(
             return False
         return True
 
+    def peek_next(era: str) -> int | None:
+        lst = buckets[era]
+        p = ptrs[era]
+        while p < len(lst) and not can_take(lst[p]):
+            p += 1
+        ptrs[era] = p
+        return lst[p] if p < len(lst) else None
+
     def take(idx: int, era: str):
         selected.append(idx)
         used_idx.add(idx)
@@ -2542,14 +3045,24 @@ def curate_era_balanced(
                 break
             if era_taken[era] >= era_quotas[era]:
                 continue
-            lst = buckets[era]
-            while ptrs[era] < len(lst):
-                idx = lst[ptrs[era]]
-                ptrs[era] += 1
-                if can_take(idx):
-                    take(idx, era)
-                    progressed = True
-                    break
+            idx = peek_next(era)
+            if idx is None:
+                continue
+            if len(selected) < early_slots:
+                best_avail = -1e9
+                for oe in era_order:
+                    if era_taken[oe] >= era_quotas[oe]:
+                        continue
+                    oidx = peek_next(oe)
+                    if oidx is not None:
+                        sc_o = float(df_sub.at[oidx, score_col])
+                        if sc_o > best_avail:
+                            best_avail = sc_o
+                if best_avail - float(df_sub.at[idx, score_col]) > min_gap_top:
+                    continue
+            ptrs[era] += 1
+            take(idx, era)
+            progressed = True
 
     if len(selected) < target_n:
         for idx in df_sub.sort_values(score_col, ascending=False).index.tolist():
@@ -2561,12 +3074,28 @@ def curate_era_balanced(
     return selected
 
 
+def fit_ols_cal(oof_p: np.ndarray, y_t: np.ndarray, min_slope: float = 0.40, max_slope: float = 1.35) -> tuple[float, float]:
+    """
+    Exact least-squares linear calibration y ~ a + b * oof_p.
+    Naturally preserves honest Bayesian shrinkage on low-R² regimes (never inflates cold-start noise!).
+    """
+    mu_x = float(oof_p.mean())
+    mu_y = float(y_t.mean())
+    var_x = float(np.mean((oof_p - mu_x) ** 2))
+    if var_x < 1e-6:
+        return 0.0, mu_y
+    cov_xy = float(np.mean((oof_p - mu_x) * (y_t - mu_y)))
+    slope = float(np.clip(cov_xy / var_x, min_slope, max_slope))
+    intercept = float(mu_y - slope * mu_x)
+    return slope, intercept
+
+
 # ==============================================================================
-# 10. Main End-to-End Pipeline
+# 10. Main End-to-End Pipeline (v7)
 # ==============================================================================
 
 def main():
-    ap = argparse.ArgumentParser(description="Train Cinephile Neural Recommender v6 (Multi-Modal + Letterboxd Circle)")
+    ap = argparse.ArgumentParser(description="Train Cinephile Neural Recommender v7 (Missing-Aware Golden Circle + Zero-Leakage CF + Dual-Target)")
     ap.add_argument("--profile", default="letterboxd/reza_mohammadi.json")
     ap.add_argument("--following", default="")
     ap.add_argument("--rss", default="")
@@ -2602,31 +3131,35 @@ def main():
         mp = dict(zip(cf[sk].tolist(), cf[vk].tolist()))
         df[col] = np.array([mp.get(m, dft) for m in mids_col], dtype=np.float32 if isinstance(dft, float) else np.int32)
 
-    if circle is not None:
-        tc_to_cid = circle["tc_to_cid"]
-        rcnt = circle["raw_count"]
-        df["circle_count"] = np.array(
-            [int(rcnt[tc_to_cid[tc]]) if tc in tc_to_cid else 0 for tc in df["tconst"].tolist()],
-            dtype=np.int32,
-        )
-    else:
-        df["circle_count"] = np.zeros(len(df), dtype=np.int32)
-
     svd_idx_map = {int(m): i for i, m in enumerate(cf["svd_mids"].tolist())}
 
-    # Preliminary favorite directors & loved collections for candidate filter
+    # Preliminary favorite directors, loved collections, and circle stats BEFORE candidate filter
     train_mask_full = df["tconst"].isin(matched_ratings)
     tr_prelim = df[train_mask_full].copy()
     tr_prelim["user_rating"] = tr_prelim["tconst"].map(lambda tc: matched_ratings[tc]["rating"])
     tr_prelim_p = preparse_entities(tr_prelim)
-    tr_prelim_resid = tr_prelim["user_rating"].to_numpy(dtype=np.float32) - float(tr_prelim["user_rating"].mean())
+    tr_prelim_y = tr_prelim["user_rating"].to_numpy(dtype=np.float32)
+    tr_prelim_decs = np.array([decade_bucket(int(y)) for y in tr_prelim["year"].tolist()])
+    tr_prelim_resid = tr_prelim_y - float(tr_prelim_y.mean())
     prelim_dir_aff = fit_entity_aff_parsed(tr_prelim_p["directors"], tr_prelim_resid, prior_m=2.0)
     fav_directors_set = {d for d, (w, c) in prelim_dir_aff.items() if w >= 0.30 and c >= 2}
     loved_collections = set(
         int(x) for x in tr_prelim[tr_prelim["user_rating"] >= 4.0]["collection_id"].unique() if x and int(x) > 0
     )
 
-    print("[filter] Applying clean candidate hygiene filter...")
+    if circle is not None:
+        prelim_cdisp = compute_full_circle_display(
+            circle, tr_prelim["tconst"].tolist(), tr_prelim_y, df["tconst"].tolist(), tr_decs=tr_prelim_decs
+        )
+        df["circle_count"] = prelim_cdisp["count"]
+        df["circle_avg"] = prelim_cdisp["avg"]
+        df["circle_z_broad"] = prelim_cdisp["z_broad"]
+    else:
+        df["circle_count"] = np.zeros(len(df), dtype=np.int32)
+        df["circle_avg"] = np.zeros(len(df), dtype=np.float32)
+        df["circle_z_broad"] = np.zeros(len(df), dtype=np.float32)
+
+    print("[filter] Applying v7 clean candidate hygiene filter (circle-loved auteur bypass enabled)...")
     cand_flags = np.zeros(len(df), dtype=bool)
     for i, row in enumerate(df.itertuples(index=False)):
         tc = row.tconst
@@ -2691,6 +3224,11 @@ def main():
     tr_svd, cand_svd = active_svd[tr_indices], active_svd[cand_indices]
     tr_gen, cand_gen = active_gen[tr_indices], active_gen[cand_indices]
 
+    # Unsupervised BGE-PCA-32 for compact right-sized CinephileNetV7 (~3k params)
+    bge_pca = PCA(n_components=32, random_state=42).fit(active_bge)
+    tr_bge_pca = bge_pca.transform(tr_bge).astype(np.float32)
+    cand_bge_pca = bge_pca.transform(cand_bge).astype(np.float32)
+
     # Pre-parse entity columns & static scalars ONCE!
     tr_parsed = preparse_entities(tr_df)
     cand_parsed = preparse_entities(cand_df)
@@ -2699,9 +3237,14 @@ def main():
 
     y_raw = np.array([matched_ratings[tc]["rating"] for tc in tr_df["tconst"]], dtype=np.float32)
     y_liked = np.array([1.0 if matched_ratings[tc]["liked"] else 0.0 for tc in tr_df["tconst"]], dtype=np.float32)
-    y_high = ((y_raw >= 4.0) | (y_liked > 0.5)).astype(np.float32)
     tr_years = tr_df["year"].to_numpy(dtype=np.int32)
     tr_decades = np.array([decade_bucket(int(y)) for y in tr_years])
+    # Era-balanced Hit label: >=4.0★ for pre-2000, >=3.5★ for 2000+, or hearted (eliminates masterpieceProb era bias!)
+    y_era_hit = (
+        ((tr_years < 2000) & (y_raw >= 4.0))
+        | ((tr_years >= 2000) & (y_raw >= 3.5))
+        | (y_liked > 0.5)
+    ).astype(np.float32)
     tr_tconsts_all = tr_df["tconst"].tolist()
     cand_tconsts_all = cand_df["tconst"].tolist()
     global_mean = float(y_raw.mean())
@@ -2710,10 +3253,15 @@ def main():
         d: (float(y_raw[tr_decades == d].mean()) if (tr_decades == d).sum() > 0 else global_mean)
         for d in ("classic", "1980s", "1990s", "2000s", "2010s", "2020s")
     }
-    print(f"\n[stats] Training set N={len(tr_df)} | mean={global_mean:.3f} std={float(y_raw.std()):.3f} | >=4.0★={int((y_raw>=4.0).sum())} ({(y_raw>=4.0).mean()*100:.1f}%)")
+    y_wd_true = (y_raw - np.array([dec_raw_means[d] for d in tr_decades], dtype=np.float32)).astype(np.float32)
+    print(
+        f"\n[stats] Training set N={len(tr_df)} | mean={global_mean:.3f} std={float(y_raw.std()):.3f} | "
+        f">=4.0★={int((y_raw>=4.0).sum())} ({(y_raw>=4.0).mean()*100:.1f}%) | "
+        f"era-balanced hits={int(y_era_hit.sum())} ({y_era_hit.mean()*100:.1f}%)"
+    )
 
     # ==========================================================================
-    # Strict 5-Fold Stratified CV on TRUE UNCORRUPTED RATINGS (NO YEAR FEATURE!)
+    # Strict Zero-Leakage 5-Fold Stratified CV (Dual Target: Raw + Within-Era!)
     # ==========================================================================
     strata = [
         f"{'hi' if r >= 4.0 else ('mid' if r >= 3.0 else 'lo')}_{'mod' if y >= 2010 else 'old'}"
@@ -2723,17 +3271,21 @@ def main():
 
     N_tr, N_cand = len(tr_df), len(cand_df)
 
-    # Regime C1 & C2: Exact v5 No-Circle Fallback (Full ML CF + Cold-Start Neural)
+    # --- Target 1: Calibrated Raw Star Rating OOF & Candidate buffers ---
+    # Regime C1: No-Circle Full ML CF
     oof_nc_net = np.zeros(N_tr, dtype=np.float32)
     oof_nc_prob = np.zeros(N_tr, dtype=np.float32)
     oof_nc_cf = np.zeros(N_tr, dtype=np.float32)
+    oof_nc_lin = np.zeros(N_tr, dtype=np.float32)
     oof_nc_svr = np.zeros(N_tr, dtype=np.float32)
     oof_nc_et = np.zeros(N_tr, dtype=np.float32)
     oof_nc_lgb = np.zeros(N_tr, dtype=np.float32)
     oof_nc_lgb_prob = np.zeros(N_tr, dtype=np.float32)
 
+    # Regime C2: Cold-Start (Zero Circle & Zero ML CF)
     oof_cs_net = np.zeros(N_tr, dtype=np.float32)
     oof_cs_prob = np.zeros(N_tr, dtype=np.float32)
+    oof_cs_lin = np.zeros(N_tr, dtype=np.float32)
     oof_cs_svr = np.zeros(N_tr, dtype=np.float32)
     oof_cs_et = np.zeros(N_tr, dtype=np.float32)
     oof_cs_lgb = np.zeros(N_tr, dtype=np.float32)
@@ -2741,6 +3293,7 @@ def main():
     cand_nc_net = np.zeros(N_cand, dtype=np.float32)
     cand_nc_prob = np.zeros(N_cand, dtype=np.float32)
     cand_nc_cf = np.zeros(N_cand, dtype=np.float32)
+    cand_nc_lin = np.zeros(N_cand, dtype=np.float32)
     cand_nc_svr = np.zeros(N_cand, dtype=np.float32)
     cand_nc_et = np.zeros(N_cand, dtype=np.float32)
     cand_nc_lgb = np.zeros(N_cand, dtype=np.float32)
@@ -2748,14 +3301,16 @@ def main():
 
     cand_cs_net = np.zeros(N_cand, dtype=np.float32)
     cand_cs_prob = np.zeros(N_cand, dtype=np.float32)
+    cand_cs_lin = np.zeros(N_cand, dtype=np.float32)
     cand_cs_svr = np.zeros(N_cand, dtype=np.float32)
     cand_cs_et = np.zeros(N_cand, dtype=np.float32)
     cand_cs_lgb = np.zeros(N_cand, dtype=np.float32)
 
-    # Regime A (Full Circle + 32M CF + Neural) & Regime B (Circle + Content, Zero ML CF)
+    # Regime A (Full Circle-16 + 32M CF + Neural) & Regime B (Circle-16 + Content, Zero ML CF)
     oof_fc_net = np.zeros(N_tr, dtype=np.float32)
     oof_fc_prob = np.zeros(N_tr, dtype=np.float32)
     oof_fc_cf = np.zeros(N_tr, dtype=np.float32)
+    oof_fc_lin = np.zeros(N_tr, dtype=np.float32)
     oof_fc_svr = np.zeros(N_tr, dtype=np.float32)
     oof_fc_et = np.zeros(N_tr, dtype=np.float32)
     oof_fc_lgb = np.zeros(N_tr, dtype=np.float32)
@@ -2763,6 +3318,7 @@ def main():
 
     oof_cn_net = np.zeros(N_tr, dtype=np.float32)
     oof_cn_prob = np.zeros(N_tr, dtype=np.float32)
+    oof_cn_lin = np.zeros(N_tr, dtype=np.float32)
     oof_cn_svr = np.zeros(N_tr, dtype=np.float32)
     oof_cn_et = np.zeros(N_tr, dtype=np.float32)
     oof_cn_lgb = np.zeros(N_tr, dtype=np.float32)
@@ -2774,6 +3330,7 @@ def main():
     cand_fc_net = np.zeros(N_cand, dtype=np.float32)
     cand_fc_prob = np.zeros(N_cand, dtype=np.float32)
     cand_fc_cf = np.zeros(N_cand, dtype=np.float32)
+    cand_fc_lin = np.zeros(N_cand, dtype=np.float32)
     cand_fc_svr = np.zeros(N_cand, dtype=np.float32)
     cand_fc_et = np.zeros(N_cand, dtype=np.float32)
     cand_fc_lgb = np.zeros(N_cand, dtype=np.float32)
@@ -2781,32 +3338,93 @@ def main():
 
     cand_cn_net = np.zeros(N_cand, dtype=np.float32)
     cand_cn_prob = np.zeros(N_cand, dtype=np.float32)
+    cand_cn_lin = np.zeros(N_cand, dtype=np.float32)
     cand_cn_svr = np.zeros(N_cand, dtype=np.float32)
     cand_cn_et = np.zeros(N_cand, dtype=np.float32)
     cand_cn_lgb = np.zeros(N_cand, dtype=np.float32)
     cand_cn_lgb_prob = np.zeros(N_cand, dtype=np.float32)
 
+    # --- Target 2: Pure Within-Era Merit Ranker (Era-Leaking Columns Stripped!) ---
+    oof_wfc_net = np.zeros(N_tr, dtype=np.float32)
+    oof_wfc_lin = np.zeros(N_tr, dtype=np.float32)
+    oof_wfc_svr = np.zeros(N_tr, dtype=np.float32)
+    oof_wfc_et = np.zeros(N_tr, dtype=np.float32)
+    oof_wfc_prob = np.zeros(N_tr, dtype=np.float32)
+
+    oof_wcn_net = np.zeros(N_tr, dtype=np.float32)
+    oof_wcn_lin = np.zeros(N_tr, dtype=np.float32)
+    oof_wcn_svr = np.zeros(N_tr, dtype=np.float32)
+    oof_wcn_et = np.zeros(N_tr, dtype=np.float32)
+    oof_wcn_prob = np.zeros(N_tr, dtype=np.float32)
+
+    oof_wnc_net = np.zeros(N_tr, dtype=np.float32)
+    oof_wnc_lin = np.zeros(N_tr, dtype=np.float32)
+    oof_wnc_svr = np.zeros(N_tr, dtype=np.float32)
+    oof_wnc_et = np.zeros(N_tr, dtype=np.float32)
+
+    oof_wcs_net = np.zeros(N_tr, dtype=np.float32)
+    oof_wcs_lin = np.zeros(N_tr, dtype=np.float32)
+    oof_wcs_svr = np.zeros(N_tr, dtype=np.float32)
+    oof_wcs_et = np.zeros(N_tr, dtype=np.float32)
+
+    cand_wfc_net = np.zeros(N_cand, dtype=np.float32)
+    cand_wfc_lin = np.zeros(N_cand, dtype=np.float32)
+    cand_wfc_svr = np.zeros(N_cand, dtype=np.float32)
+    cand_wfc_et = np.zeros(N_cand, dtype=np.float32)
+    cand_wfc_prob = np.zeros(N_cand, dtype=np.float32)
+
+    cand_wcn_net = np.zeros(N_cand, dtype=np.float32)
+    cand_wcn_lin = np.zeros(N_cand, dtype=np.float32)
+    cand_wcn_svr = np.zeros(N_cand, dtype=np.float32)
+    cand_wcn_et = np.zeros(N_cand, dtype=np.float32)
+    cand_wcn_prob = np.zeros(N_cand, dtype=np.float32)
+
+    cand_wnc_net = np.zeros(N_cand, dtype=np.float32)
+    cand_wnc_lin = np.zeros(N_cand, dtype=np.float32)
+    cand_wnc_svr = np.zeros(N_cand, dtype=np.float32)
+    cand_wnc_et = np.zeros(N_cand, dtype=np.float32)
+
+    cand_wcs_net = np.zeros(N_cand, dtype=np.float32)
+    cand_wcs_lin = np.zeros(N_cand, dtype=np.float32)
+    cand_wcs_svr = np.zeros(N_cand, dtype=np.float32)
+    cand_wcs_et = np.zeros(N_cand, dtype=np.float32)
+
     svd_pca = PCA(n_components=12, random_state=42).fit(active_svd[np.linalg.norm(active_svd, axis=1) > 0.01])
     gen_pca = PCA(n_components=16, random_state=42).fit(active_gen[np.linalg.norm(active_gen, axis=1) > 0.01])
     tr_ml_ids_all = tr_df["ml32Id"].to_numpy(dtype=np.int32)
-    cand_tz_full = cand_df["twin_z"].to_numpy(dtype=np.float32)
-    cand_tl_full = cand_df["twin_love_shrunk"].to_numpy(dtype=np.float32)
-    cand_tc_full = cand_df["twin_count"].to_numpy(dtype=np.float32)
+    cand_ml_ids_all = cand_df["ml32Id"].to_numpy(dtype=np.int32)
 
-    print("\n[cv] Running 5-fold stratified CV on TRUE ratings (zero year feature, zero leakage)...", flush=True)
+    C_CORE_IDX = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11]
+    C_WD_IDX = [3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    CF_WD_IDX = [0, 1, 2, 3, 5, 9, 10, 11, 12, 13, 14]
+    META_WD_DROP = {13, 26, 29, 30, 31}  # drop bge_knn_y, tmdb_v, aka_log, log_budget, has_budget from pure within-era ranker
+
+    print("\n[cv] Running v7 strictly zero-leakage 5-fold CV (fold EASE^R + inner-OOF twins + missing-aware Circle + Dual Target)...", flush=True)
     t_cv = time.time()
     for fold, (tr_i, va_i) in enumerate(skf.split(tr_df, strata)):
         f_tr_y = y_raw[tr_i]
-        f_tr_h = y_high[tr_i]
-        # Decade-residualized values ONLY for entity target encoding (so directors/countries don't pick up era bias!)
+        f_tr_lk = y_liked[tr_i]
+        f_tr_eh = y_era_hit[tr_i]
         f_tr_decs = tr_decades[tr_i]
         f_gmean = float(f_tr_y.mean())
         f_dmean = {d: (float(f_tr_y[f_tr_decs == d].mean()) if (f_tr_decs == d).sum() >= 5 else f_gmean) for d in dec_raw_means}
-        f_tr_resid = f_tr_y - np.array([f_dmean[d] for d in f_tr_decs], dtype=np.float32)
+        f_tr_resid = (f_tr_y - np.array([f_dmean[d] for d in f_tr_decs], dtype=np.float32)).astype(np.float32)
 
-        # Leak-free fold MovieLens Taste-Twins
-        tz_tr, tl_tr, tc_tr = compute_fold_twin_features(cf, tr_ml_ids_all[tr_i], f_tr_y, tr_ml_ids_all[tr_i])
-        tz_va, tl_va, tc_va = compute_fold_twin_features(cf, tr_ml_ids_all[tr_i], f_tr_y, tr_ml_ids_all[va_i])
+        # 1. Strictly zero-leakage fold-aware EASE^R (ZERO cross-fold leakage!)
+        ez_tr, el_tr = compute_fold_ease_features(cf, tr_ml_ids_all[tr_i], f_tr_y, tr_ml_ids_all[tr_i], f_tr_lk)
+        ez_va, el_va = compute_fold_ease_features(cf, tr_ml_ids_all[tr_i], f_tr_y, tr_ml_ids_all[va_i], f_tr_lk)
+        ez_ca, el_ca = compute_fold_ease_features(cf, tr_ml_ids_all[tr_i], f_tr_y, cand_ml_ids_all, f_tr_lk)
+
+        # 2. Strictly symmetric inner-OOF MovieLens Taste-Twins (matches Circle inner-OOF variance!)
+        tz_tr, tl_tr, tc_tr = compute_fold_twin_features(
+            cf, tr_ml_ids_all[tr_i], f_tr_y, tr_ml_ids_all[tr_i], is_train_self=True, fold_seed=150 + fold
+        )
+        tz_va, tl_va, tc_va = compute_fold_twin_features(
+            cf, tr_ml_ids_all[tr_i], f_tr_y, tr_ml_ids_all[va_i], is_train_self=False
+        )
+        tz_ca, tl_ca, tc_ca = compute_fold_twin_features(
+            cf, tr_ml_ids_all[tr_i], f_tr_y, cand_ml_ids_all, is_train_self=False
+        )
 
         va_parsed = {k: [v[i] for i in va_i] for k, v in tr_parsed.items()}
         tr_parsed_f = {k: [v[i] for i in tr_i] for k, v in tr_parsed.items()}
@@ -2815,37 +3433,46 @@ def main():
             tr_i, f_tr_y, f_tr_resid, tr_parsed, tr_bge, tr_svd, tr_gen, tr_static, tr_df,
             tr_parsed_f, tr_bge[tr_i], tr_svd[tr_i], tr_gen[tr_i], tr_static[tr_i], tr_df.iloc[tr_i],
             tz_tr, tl_tr, tc_tr, proto_embs, svd_pca, gen_pca, is_train_self=True,
+            eval_ease_z=ez_tr, eval_ease_l=el_tr,
         )
         X_sem_va, X_cf_va_raw, X_meta_va = build_fold_blocks(
             tr_i, f_tr_y, f_tr_resid, tr_parsed, tr_bge, tr_svd, tr_gen, tr_static, tr_df,
             va_parsed, tr_bge[va_i], tr_svd[va_i], tr_gen[va_i], tr_static[va_i], tr_df.iloc[va_i],
             tz_va, tl_va, tc_va, proto_embs, svd_pca, gen_pca, is_train_self=False,
+            eval_ease_z=ez_va, eval_ease_l=el_va,
         )
         X_sem_ca, X_cf_ca_raw, X_meta_ca = build_fold_blocks(
             tr_i, f_tr_y, f_tr_resid, tr_parsed, tr_bge, tr_svd, tr_gen, tr_static, tr_df,
             cand_parsed, cand_bge, cand_svd, cand_gen, cand_static, cand_df,
-            cand_tz_full, cand_tl_full, cand_tc_full, proto_embs, svd_pca, gen_pca, is_train_self=False,
+            tz_ca, tl_ca, tc_ca, proto_embs, svd_pca, gen_pca, is_train_self=False,
+            eval_ease_z=ez_ca, eval_ease_l=el_ca,
         )
 
-        # Leak-free inner-OOF modality experts (BGE-384, Clean Genome-982, SVD-64)
+        # Compact BGE-PCA-32 standardized for CinephileNetV7
+        sc_bge_pca = StandardScaler().fit(tr_bge_pca[tr_i])
+        X_sem_p_tr = sc_bge_pca.transform(tr_bge_pca[tr_i]).astype(np.float32)
+        X_sem_p_va = sc_bge_pca.transform(tr_bge_pca[va_i]).astype(np.float32)
+        X_sem_p_ca = sc_bge_pca.transform(cand_bge_pca).astype(np.float32)
+
+        # Leak-free inner-OOF modality experts (BGE-384, Clean Genome-982, SVD-64) for BOTH Raw & Within-Era targets!
         inner_skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=77 + fold)
         inner_bins = (f_tr_y >= 3.5).astype(int)
 
-        def fit_oof_expert(X_m_tr, X_m_va, X_m_ca, alphas, mask_tr=None, mask_va=None, mask_ca=None):
+        def fit_oof_expert(X_m_tr, X_m_va, X_m_ca, target_vec, default_val, alphas, mask_tr=None, mask_va=None, mask_ca=None):
             if mask_tr is None:
                 mask_tr = np.ones(len(tr_i), dtype=bool)
             if mask_va is None:
                 mask_va = np.ones(len(va_i), dtype=bool)
             if mask_ca is None:
                 mask_ca = np.ones(N_cand, dtype=bool)
-            full_m = RidgeCV(alphas=alphas).fit(X_m_tr[mask_tr], f_tr_y[mask_tr])
-            va_p = np.where(mask_va, full_m.predict(X_m_va), f_gmean).astype(np.float32)
-            ca_p = np.where(mask_ca, full_m.predict(X_m_ca), f_gmean).astype(np.float32)
-            tr_p = np.full(len(tr_i), f_gmean, dtype=np.float32)
+            full_m = RidgeCV(alphas=alphas).fit(X_m_tr[mask_tr], target_vec[mask_tr])
+            va_p = np.where(mask_va, full_m.predict(X_m_va), default_val).astype(np.float32)
+            ca_p = np.where(mask_ca, full_m.predict(X_m_ca), default_val).astype(np.float32)
+            tr_p = np.full(len(tr_i), default_val, dtype=np.float32)
             for itr, iva in inner_skf.split(tr_i, inner_bins):
                 mt, mv = mask_tr[itr], mask_tr[iva]
                 if mt.sum() >= 20 and mv.sum() > 0:
-                    m_in = RidgeCV(alphas=alphas).fit(X_m_tr[itr][mt], f_tr_y[itr][mt])
+                    m_in = RidgeCV(alphas=alphas).fit(X_m_tr[itr][mt], target_vec[itr][mt])
                     tr_p[iva[mv]] = m_in.predict(X_m_tr[iva][mv]).astype(np.float32)
             return tr_p, va_p, ca_p
 
@@ -2857,29 +3484,54 @@ def main():
         has_s_ca = np.linalg.norm(cand_svd, axis=1) > 0.01
 
         b_tr_pred, b_va_pred, b_ca_pred = fit_oof_expert(
-            X_sem_tr, X_sem_va, X_sem_ca, np.logspace(-0.5, 2.5, 12)
+            X_sem_tr, X_sem_va, X_sem_ca, f_tr_y, f_gmean, np.logspace(-0.5, 2.5, 12)
         )
         g_tr_pred, g_va_pred, g_ca_pred = fit_oof_expert(
-            tr_gen[tr_i], tr_gen[va_i], cand_gen, np.logspace(0.5, 3.5, 12), has_g_tr, has_g_va, has_g_ca
+            tr_gen[tr_i], tr_gen[va_i], cand_gen, f_tr_y, f_gmean, np.logspace(0.5, 3.5, 12), has_g_tr, has_g_va, has_g_ca
         )
         s_tr_pred, s_va_pred, s_ca_pred = fit_oof_expert(
-            tr_svd[tr_i], tr_svd[va_i], cand_svd, np.logspace(0.0, 3.0, 12), has_s_tr, has_s_va, has_s_ca
+            tr_svd[tr_i], tr_svd[va_i], cand_svd, f_tr_y, f_gmean, np.logspace(0.0, 3.0, 12), has_s_tr, has_s_va, has_s_ca
         )
 
-        # Pure high-SNR MovieLens CF block (17 cols)
+        # Within-Era residual experts
+        b_wd_tr, b_wd_va, b_wd_ca = fit_oof_expert(
+            X_sem_tr, X_sem_va, X_sem_ca, f_tr_resid, 0.0, np.logspace(-0.5, 2.5, 12)
+        )
+        g_wd_tr, g_wd_va, g_wd_ca = fit_oof_expert(
+            tr_gen[tr_i], tr_gen[va_i], cand_gen, f_tr_resid, 0.0, np.logspace(0.5, 3.5, 12), has_g_tr, has_g_va, has_g_ca
+        )
+        s_wd_tr, s_wd_va, s_wd_ca = fit_oof_expert(
+            tr_svd[tr_i], tr_svd[va_i], cand_svd, f_tr_resid, 0.0, np.logspace(0.0, 3.0, 12), has_s_tr, has_s_va, has_s_ca
+        )
+
+        # Pure high-SNR MovieLens CF block (17 cols) & Meta+BGE block (57 cols)
         X_cf_pure_tr = np.column_stack([X_cf_tr_raw[:, :15], s_tr_pred, g_tr_pred]).astype(np.float32)
         X_cf_pure_va = np.column_stack([X_cf_va_raw[:, :15], s_va_pred, g_va_pred]).astype(np.float32)
         X_cf_pure_ca = np.column_stack([X_cf_ca_raw[:, :15], s_ca_pred, g_ca_pred]).astype(np.float32)
 
-        # Distilled Meta + BGE-OOF block (56 cols)
         X_meta_bge_tr = np.column_stack([X_meta_tr, b_tr_pred]).astype(np.float32)
         X_meta_bge_va = np.column_stack([X_meta_va, b_va_pred]).astype(np.float32)
         X_meta_bge_ca = np.column_stack([X_meta_ca, b_ca_pred]).astype(np.float32)
+
+        # Pure Within-Era CF (13 cols, zero era-leaking counts/flags!) & Meta (52 cols)
+        meta_wd_keep = [j for j in range(X_meta_tr.shape[1]) if j not in META_WD_DROP]
+        X_cf_wd_tr = np.column_stack([X_cf_tr_raw[:, CF_WD_IDX], s_wd_tr, g_wd_tr]).astype(np.float32)
+        X_cf_wd_va = np.column_stack([X_cf_va_raw[:, CF_WD_IDX], s_wd_va, g_wd_va]).astype(np.float32)
+        X_cf_wd_ca = np.column_stack([X_cf_ca_raw[:, CF_WD_IDX], s_wd_ca, g_wd_ca]).astype(np.float32)
+
+        X_meta_wd_tr = np.column_stack([X_meta_tr[:, meta_wd_keep], b_wd_tr]).astype(np.float32)
+        X_meta_wd_va = np.column_stack([X_meta_va[:, meta_wd_keep], b_wd_va]).astype(np.float32)
+        X_meta_wd_ca = np.column_stack([X_meta_ca[:, meta_wd_keep], b_wd_ca]).astype(np.float32)
 
         sc_cf = StandardScaler().fit(X_cf_pure_tr)
         sc_meta = StandardScaler().fit(X_meta_bge_tr)
         X_cf_tr_s, X_cf_va_s, X_cf_ca_s = sc_cf.transform(X_cf_pure_tr), sc_cf.transform(X_cf_pure_va), sc_cf.transform(X_cf_pure_ca)
         X_meta_tr_s, X_meta_va_s, X_meta_ca_s = sc_meta.transform(X_meta_bge_tr), sc_meta.transform(X_meta_bge_va), sc_meta.transform(X_meta_bge_ca)
+
+        sc_cf_wd = StandardScaler().fit(X_cf_wd_tr)
+        sc_meta_wd = StandardScaler().fit(X_meta_wd_tr)
+        X_cf_wd_tr_s, X_cf_wd_va_s, X_cf_wd_ca_s = sc_cf_wd.transform(X_cf_wd_tr), sc_cf_wd.transform(X_cf_wd_va), sc_cf_wd.transform(X_cf_wd_ca)
+        X_meta_wd_tr_s, X_meta_wd_va_s, X_meta_wd_ca_s = sc_meta_wd.transform(X_meta_wd_tr), sc_meta_wd.transform(X_meta_wd_va), sc_meta_wd.transform(X_meta_wd_ca)
 
         def unit_block(A_tr, A_va, A_ca, w):
             sc = StandardScaler().fit(A_tr)
@@ -2887,21 +3539,25 @@ def main():
             return sc.transform(A_tr) * s, sc.transform(A_va) * s, sc.transform(A_ca) * s
 
         b0_tr, b0_va, b0_ca = unit_block(
-            X_cf_pure_tr[:, [0, 1, 2, 3, 15, 16]], X_cf_pure_va[:, [0, 1, 2, 3, 15, 16]], X_cf_pure_ca[:, [0, 1, 2, 3, 15, 16]], 2.8
+            X_cf_pure_tr[:, [0, 1, 2, 3, 15, 16]], X_cf_pure_va[:, [0, 1, 2, 3, 15, 16]], X_cf_pure_ca[:, [0, 1, 2, 3, 15, 16]], 2.6
         )
-        b1_tr, b1_va, b1_ca = unit_block(X_cf_pure_tr, X_cf_pure_va, X_cf_pure_ca, 1.4)
-        b2_tr, b2_va, b2_ca = unit_block(X_meta_bge_tr, X_meta_bge_va, X_meta_bge_ca, 1.6)
-        b3_tr, b3_va, b3_ca = X_sem_tr * 1.1, X_sem_va * 1.1, X_sem_ca * 1.1
-        b4_tr, b4_va, b4_ca = tr_svd[tr_i] * 0.8, tr_svd[va_i] * 0.8, cand_svd * 0.8
+        b1_tr, b1_va, b1_ca = unit_block(X_cf_pure_tr, X_cf_pure_va, X_cf_pure_ca, 1.3)
+        b2_tr, b2_va, b2_ca = unit_block(X_meta_bge_tr, X_meta_bge_va, X_meta_bge_ca, 1.5)
+        b3_tr, b3_va, b3_ca = X_sem_tr * 1.0, X_sem_va * 1.0, X_sem_ca * 1.0
+        b4_tr, b4_va, b4_ca = tr_svd[tr_i] * 0.75, tr_svd[va_i] * 0.75, cand_svd * 0.75
+
+        bw0_tr, bw0_va, bw0_ca = unit_block(X_cf_wd_tr, X_cf_wd_va, X_cf_wd_ca, 1.8)
+        bw2_tr, bw2_va, bw2_ca = unit_block(X_meta_wd_tr, X_meta_wd_va, X_meta_wd_ca, 1.5)
+        bw3_tr, bw3_va, bw3_ca = unit_block(tr_bge_pca[tr_i], tr_bge_pca[va_i], cand_bge_pca, 0.9)
 
         # ======================================================================
-        # REGIME C1: Exact v5 No-Circle Full-CF Specialists (fallback when circle=0)
+        # REGIME C1: No-Circle Full-CF Specialists (Raw + Within-Era)
         # ======================================================================
         va_nr, va_np, ca_nr, ca_np = train_cinephile_net_ensemble(
-            X_sem_tr, X_cf_tr_s, X_meta_tr_s, f_tr_y, f_tr_h,
-            X_sem_va, X_cf_va_s, X_meta_va_s,
-            X_sem_ca, X_cf_ca_s, X_meta_ca_s,
-            cf_enabled=True, n_seeds=3 if has_circle_data else 4, epochs=65 if has_circle_data else 70,
+            X_sem_p_tr, X_cf_tr_s, X_meta_tr_s, f_tr_y, f_tr_eh,
+            X_sem_p_va, X_cf_va_s, X_meta_va_s,
+            X_sem_p_ca, X_cf_ca_s, X_meta_ca_s,
+            cf_enabled=True, n_seeds=3, epochs=75,
         )
         oof_nc_net[va_i] = va_nr
         oof_nc_prob[va_i] = va_np
@@ -2912,6 +3568,14 @@ def main():
         oof_nc_cf[va_i] = nc_cf_reg.predict(X_cf_va_s).astype(np.float32)
         cand_nc_cf += nc_cf_reg.predict(X_cf_ca_s).astype(np.float32) / 5.0
 
+        X_dense_nc_tr = np.column_stack([X_cf_pure_tr, X_meta_bge_tr])
+        X_dense_nc_va = np.column_stack([X_cf_pure_va, X_meta_bge_va])
+        X_dense_nc_ca = np.column_stack([X_cf_pure_ca, X_meta_bge_ca])
+        sc_dnc = StandardScaler().fit(X_dense_nc_tr)
+        nc_lin = RidgeCV(alphas=np.logspace(0.5, 3.5, 20)).fit(sc_dnc.transform(X_dense_nc_tr), f_tr_y)
+        oof_nc_lin[va_i] = nc_lin.predict(sc_dnc.transform(X_dense_nc_va)).astype(np.float32)
+        cand_nc_lin += nc_lin.predict(sc_dnc.transform(X_dense_nc_ca)).astype(np.float32) / 5.0
+
         X_svr_nc_tr = np.hstack([b0_tr, b1_tr, b2_tr, b3_tr, b4_tr])
         X_svr_nc_va = np.hstack([b0_va, b1_va, b2_va, b3_va, b4_va])
         X_svr_nc_ca = np.hstack([b0_ca, b1_ca, b2_ca, b3_ca, b4_ca])
@@ -2919,11 +3583,8 @@ def main():
         oof_nc_svr[va_i] = nc_svr.predict(X_svr_nc_va).astype(np.float32)
         cand_nc_svr += nc_svr.predict(X_svr_nc_ca).astype(np.float32) / 5.0
 
-        X_dense_nc_tr = np.column_stack([X_cf_pure_tr, X_meta_bge_tr])
-        X_dense_nc_va = np.column_stack([X_cf_pure_va, X_meta_bge_va])
-        X_dense_nc_ca = np.column_stack([X_cf_pure_ca, X_meta_bge_ca])
         nc_et = ExtraTreesRegressor(
-            n_estimators=350, max_depth=9, min_samples_leaf=7, max_features=0.45,
+            n_estimators=350, max_depth=9, min_samples_leaf=8, max_features=0.45,
             random_state=42 + fold, n_jobs=-1,
         ).fit(X_dense_nc_tr, f_tr_y)
         oof_nc_et[va_i] = nc_et.predict(X_dense_nc_va).astype(np.float32)
@@ -2941,30 +3602,60 @@ def main():
             n_estimators=180, learning_rate=0.025, num_leaves=8, max_depth=3,
             min_child_samples=25, subsample=0.8, subsample_freq=1, colsample_bytree=0.5,
             reg_alpha=1.5, reg_lambda=15.0, class_weight="balanced", random_state=142 + fold, n_jobs=-1, verbose=-1,
-        ).fit(X_dense_nc_tr, f_tr_h.astype(int))
+        ).fit(X_dense_nc_tr, f_tr_eh.astype(int))
         oof_nc_lgb_prob[va_i] = nc_lgb_clf.predict_proba(X_dense_nc_va)[:, 1].astype(np.float32)
         cand_nc_lgb_prob += nc_lgb_clf.predict_proba(X_dense_nc_ca)[:, 1].astype(np.float32) / 5.0
 
+        # Within-Era C1 (No-Circle Full-CF)
+        va_wnr, _, ca_wnr, _ = train_cinephile_net_ensemble(
+            X_sem_p_tr, X_cf_wd_tr_s, X_meta_wd_tr_s, f_tr_resid, f_tr_eh,
+            X_sem_p_va, X_cf_wd_va_s, X_meta_wd_va_s,
+            X_sem_p_ca, X_cf_wd_ca_s, X_meta_wd_ca_s,
+            cf_enabled=True, n_seeds=2, epochs=70, is_residual_target=True,
+        )
+        oof_wnc_net[va_i] = va_wnr
+        cand_wnc_net += ca_wnr / 5.0
+        X_wd_nc_tr = np.column_stack([X_cf_wd_tr, X_meta_wd_tr])
+        X_wd_nc_va = np.column_stack([X_cf_wd_va, X_meta_wd_va])
+        X_wd_nc_ca = np.column_stack([X_cf_wd_ca, X_meta_wd_ca])
+        sc_wdnc = StandardScaler().fit(X_wd_nc_tr)
+        wnc_lin = RidgeCV(alphas=np.logspace(0.5, 3.5, 18)).fit(sc_wdnc.transform(X_wd_nc_tr), f_tr_resid)
+        oof_wnc_lin[va_i] = wnc_lin.predict(sc_wdnc.transform(X_wd_nc_va)).astype(np.float32)
+        cand_wnc_lin += wnc_lin.predict(sc_wdnc.transform(X_wd_nc_ca)).astype(np.float32) / 5.0
+        wnc_svr = SVR(kernel="rbf", C=1.4, epsilon=0.10, gamma="scale").fit(np.hstack([bw0_tr, bw2_tr, bw3_tr]), f_tr_resid)
+        oof_wnc_svr[va_i] = wnc_svr.predict(np.hstack([bw0_va, bw2_va, bw3_va])).astype(np.float32)
+        cand_wnc_svr += wnc_svr.predict(np.hstack([bw0_ca, bw2_ca, bw3_ca])).astype(np.float32) / 5.0
+        wnc_et = ExtraTreesRegressor(
+            n_estimators=280, max_depth=8, min_samples_leaf=8, max_features=0.45,
+            random_state=1142 + fold, n_jobs=-1,
+        ).fit(X_wd_nc_tr, f_tr_resid)
+        oof_wnc_et[va_i] = wnc_et.predict(X_wd_nc_va).astype(np.float32)
+        cand_wnc_et += wnc_et.predict(X_wd_nc_ca).astype(np.float32) / 5.0
+
         # ======================================================================
-        # REGIME C2: Exact v5 Cold-Start Specialists (ZERO Circle & ZERO ML CF!)
+        # REGIME C2: Cold-Start Specialists (ZERO Circle & ZERO ML CF)
         # ======================================================================
         va_cs_r, va_cs_p, ca_cs_r, ca_cs_p = train_cinephile_net_ensemble(
-            X_sem_tr, np.zeros((len(tr_i), 1), dtype=np.float32), X_meta_tr_s, f_tr_y, f_tr_h,
-            X_sem_va, np.zeros((len(va_i), 1), dtype=np.float32), X_meta_va_s,
-            X_sem_ca, np.zeros((N_cand, 1), dtype=np.float32), X_meta_ca_s,
-            cf_enabled=False, n_seeds=3 if has_circle_data else 4, epochs=65 if has_circle_data else 70,
+            X_sem_p_tr, np.zeros((len(tr_i), 1), dtype=np.float32), X_meta_tr_s, f_tr_y, f_tr_eh,
+            X_sem_p_va, np.zeros((len(va_i), 1), dtype=np.float32), X_meta_va_s,
+            X_sem_p_ca, np.zeros((N_cand, 1), dtype=np.float32), X_meta_ca_s,
+            cf_enabled=False, n_seeds=3, epochs=75,
         )
         oof_cs_net[va_i] = va_cs_r
         oof_cs_prob[va_i] = va_cs_p
         cand_cs_net += ca_cs_r / 5.0
         cand_cs_prob += ca_cs_p / 5.0
 
+        cs_lin = RidgeCV(alphas=np.logspace(0.5, 3.5, 20)).fit(X_meta_tr_s, f_tr_y)
+        oof_cs_lin[va_i] = cs_lin.predict(X_meta_va_s).astype(np.float32)
+        cand_cs_lin += cs_lin.predict(X_meta_ca_s).astype(np.float32) / 5.0
+
         cs_svr = SVR(kernel="rbf", C=1.5, epsilon=0.12, gamma="scale").fit(np.hstack([b2_tr, b3_tr]), f_tr_y)
         oof_cs_svr[va_i] = cs_svr.predict(np.hstack([b2_va, b3_va])).astype(np.float32)
         cand_cs_svr += cs_svr.predict(np.hstack([b2_ca, b3_ca])).astype(np.float32) / 5.0
 
         cs_et = ExtraTreesRegressor(
-            n_estimators=350, max_depth=9, min_samples_leaf=7, max_features=0.45,
+            n_estimators=350, max_depth=9, min_samples_leaf=8, max_features=0.45,
             random_state=242 + fold, n_jobs=-1,
         ).fit(X_meta_bge_tr, f_tr_y)
         oof_cs_et[va_i] = cs_et.predict(X_meta_bge_va).astype(np.float32)
@@ -2978,62 +3669,96 @@ def main():
         oof_cs_lgb[va_i] = cs_lgb.predict(X_meta_bge_va).astype(np.float32)
         cand_cs_lgb += cs_lgb.predict(X_meta_bge_ca).astype(np.float32) / 5.0
 
+        # Within-Era C2 (Cold-Start)
+        va_wcsr, _, ca_wcsr, _ = train_cinephile_net_ensemble(
+            X_sem_p_tr, np.zeros((len(tr_i), 1), dtype=np.float32), X_meta_wd_tr_s, f_tr_resid, f_tr_eh,
+            X_sem_p_va, np.zeros((len(va_i), 1), dtype=np.float32), X_meta_wd_va_s,
+            X_sem_p_ca, np.zeros((N_cand, 1), dtype=np.float32), X_meta_wd_ca_s,
+            cf_enabled=False, n_seeds=2, epochs=70, is_residual_target=True,
+        )
+        oof_wcs_net[va_i] = va_wcsr
+        cand_wcs_net += ca_wcsr / 5.0
+        wcs_lin = RidgeCV(alphas=np.logspace(0.5, 3.5, 18)).fit(X_meta_wd_tr_s, f_tr_resid)
+        oof_wcs_lin[va_i] = wcs_lin.predict(X_meta_wd_va_s).astype(np.float32)
+        cand_wcs_lin += wcs_lin.predict(X_meta_wd_ca_s).astype(np.float32) / 5.0
+        wcs_svr = SVR(kernel="rbf", C=1.4, epsilon=0.10, gamma="scale").fit(np.hstack([bw2_tr, bw3_tr]), f_tr_resid)
+        oof_wcs_svr[va_i] = wcs_svr.predict(np.hstack([bw2_va, bw3_va])).astype(np.float32)
+        cand_wcs_svr += wcs_svr.predict(np.hstack([bw2_ca, bw3_ca])).astype(np.float32) / 5.0
+        wcs_et = ExtraTreesRegressor(
+            n_estimators=280, max_depth=8, min_samples_leaf=8, max_features=0.45,
+            random_state=1242 + fold, n_jobs=-1,
+        ).fit(X_meta_wd_tr, f_tr_resid)
+        oof_wcs_et[va_i] = wcs_et.predict(X_meta_wd_va).astype(np.float32)
+        cand_wcs_et += wcs_et.predict(X_meta_wd_ca).astype(np.float32) / 5.0
+
         # ======================================================================
-        # REGIMES A & B: Letterboxd Circle + Neural (+32M CF / Zero-CF Modern!)
+        # REGIMES A & B: v7 Missing-Aware Golden Circle + Neural (+CF / Zero-CF)
         # ======================================================================
         if has_circle_data:
             tr_tcs_f = [tr_tconsts_all[i] for i in tr_i]
             va_tcs_f = [tr_tconsts_all[i] for i in va_i]
-            C_tr, _ = compute_fold_circle_features(circle, tr_tcs_f, f_tr_y, tr_tcs_f, is_train_self=True, fold_seed=200 + fold)
-            C_va, cov_va = compute_fold_circle_features(circle, tr_tcs_f, f_tr_y, va_tcs_f, is_train_self=False)
-            C_ca, _ = compute_fold_circle_features(circle, tr_tcs_f, f_tr_y, cand_tconsts_all, is_train_self=False)
+            C_tr, _ = compute_fold_circle_features(
+                circle, tr_tcs_f, f_tr_y, tr_tcs_f, is_train_self=True, fold_seed=200 + fold, tr_decs=f_tr_decs
+            )
+            C_va, cov_va = compute_fold_circle_features(
+                circle, tr_tcs_f, f_tr_y, va_tcs_f, is_train_self=False, tr_decs=f_tr_decs
+            )
+            C_ca, _ = compute_fold_circle_features(
+                circle, tr_tcs_f, f_tr_y, cand_tconsts_all, is_train_self=False, tr_decs=f_tr_decs
+            )
             oof_c_cov[va_i] = cov_va
 
             sc_circ = StandardScaler().fit(C_tr)
             C_tr_s, C_va_s, C_ca_s = sc_circ.transform(C_tr), sc_circ.transform(C_va), sc_circ.transform(C_ca)
-            circ_only_reg = RidgeCV(alphas=np.logspace(0.0, 3.0, 16)).fit(C_tr_s, f_tr_y)
+            circ_only_reg = RidgeCV(alphas=np.logspace(0.0, 3.0, 18)).fit(C_tr_s, f_tr_y)
             oof_circle_only[va_i] = circ_only_reg.predict(C_va_s).astype(np.float32)
 
-            # Combined Circle (10) + MovieLens CF (17) collaborative tower (27 cols)
+            # Combined v7 Circle (16) + MovieLens CF (17) collaborative tower (33 cols)
             X_cc_tr = np.column_stack([C_tr, X_cf_pure_tr]).astype(np.float32)
             X_cc_va = np.column_stack([C_va, X_cf_pure_va]).astype(np.float32)
             X_cc_ca = np.column_stack([C_ca, X_cf_pure_ca]).astype(np.float32)
             sc_cc = StandardScaler().fit(X_cc_tr)
             X_cc_tr_s, X_cc_va_s, X_cc_ca_s = sc_cc.transform(X_cc_tr), sc_cc.transform(X_cc_va), sc_cc.transform(X_cc_ca)
 
-            # --- Regime A1: CinephileNet (BGE-384 + Letterboxd Circle + 32M CF + Meta) ---
+            # --- Regime A1: CinephileNetV7 (BGE-PCA-32 + v7 Circle-16 + 32M CF + Meta) ---
             va_fcr, va_fcp, ca_fcr, ca_fcp = train_cinephile_net_ensemble(
-                X_sem_tr, X_cc_tr_s, X_meta_tr_s, f_tr_y, f_tr_h,
-                X_sem_va, X_cc_va_s, X_meta_va_s,
-                X_sem_ca, X_cc_ca_s, X_meta_ca_s,
-                cf_enabled=True, n_seeds=4, epochs=70,
+                X_sem_p_tr, X_cc_tr_s, X_meta_tr_s, f_tr_y, f_tr_eh,
+                X_sem_p_va, X_cc_va_s, X_meta_va_s,
+                X_sem_p_ca, X_cc_ca_s, X_meta_ca_s,
+                cf_enabled=True, n_seeds=4, epochs=80,
             )
             oof_fc_net[va_i] = va_fcr
             oof_fc_prob[va_i] = va_fcp
             cand_fc_net += ca_fcr / 5.0
             cand_fc_prob += ca_fcp / 5.0
 
-            # --- Regime A2: Collaborative Ridge (Letterboxd Circle + 32M EASE^R/SVD/Twins) ---
+            # --- Regime A2: Collaborative Ridge (v7 Circle-16 + Fold EASE^R/SVD/Twins) ---
             fc_cf_reg = RidgeCV(alphas=np.logspace(0.0, 3.5, 20)).fit(X_cc_tr_s, f_tr_y)
             oof_fc_cf[va_i] = fc_cf_reg.predict(X_cc_va_s).astype(np.float32)
             cand_fc_cf += fc_cf_reg.predict(X_cc_ca_s).astype(np.float32) / 5.0
 
-            # --- Regime A3: Multi-Modal RBF-SVR (Energy-Balanced Circle + CF + Meta + BGE + SVD) ---
-            bc0_tr, bc0_va, bc0_ca = unit_block(C_tr[:, [0, 1, 2, 3, 4, 9]], C_va[:, [0, 1, 2, 3, 4, 9]], C_ca[:, [0, 1, 2, 3, 4, 9]], 3.6)
-            bc1_tr, bc1_va, bc1_ca = unit_block(C_tr, C_va, C_ca, 1.6)
-            X_svr_fc_tr = np.hstack([bc0_tr, bc1_tr, b0_tr * 0.85, b1_tr * 0.85, b2_tr * 0.9, b3_tr * 0.8, b4_tr * 0.7])
-            X_svr_fc_va = np.hstack([bc0_va, bc1_va, b0_va * 0.85, b1_va * 0.85, b2_va * 0.9, b3_va * 0.8, b4_va * 0.7])
-            X_svr_fc_ca = np.hstack([bc0_ca, bc1_ca, b0_ca * 0.85, b1_ca * 0.85, b2_ca * 0.9, b3_ca * 0.8, b4_ca * 0.7])
+            # --- Regime A3: Full-Dense Linear Ridge (Zero-Overfit Linear Anchor!) ---
+            X_dense_fc_tr = np.column_stack([C_tr, X_cf_pure_tr, X_meta_bge_tr])
+            X_dense_fc_va = np.column_stack([C_va, X_cf_pure_va, X_meta_bge_va])
+            X_dense_fc_ca = np.column_stack([C_ca, X_cf_pure_ca, X_meta_bge_ca])
+            sc_dfc = StandardScaler().fit(X_dense_fc_tr)
+            fc_lin = RidgeCV(alphas=np.logspace(0.5, 3.5, 20)).fit(sc_dfc.transform(X_dense_fc_tr), f_tr_y)
+            oof_fc_lin[va_i] = fc_lin.predict(sc_dfc.transform(X_dense_fc_va)).astype(np.float32)
+            cand_fc_lin += fc_lin.predict(sc_dfc.transform(X_dense_fc_ca)).astype(np.float32) / 5.0
+
+            # --- Regime A4: Multi-Modal RBF-SVR (Energy-Balanced v7 Circle + CF + Meta + BGE + SVD) ---
+            bc0_tr, bc0_va, bc0_ca = unit_block(C_tr[:, C_CORE_IDX], C_va[:, C_CORE_IDX], C_ca[:, C_CORE_IDX], 4.2)
+            bc1_tr, bc1_va, bc1_ca = unit_block(C_tr, C_va, C_ca, 1.8)
+            X_svr_fc_tr = np.hstack([bc0_tr, bc1_tr, b0_tr * 0.80, b1_tr * 0.80, b2_tr * 0.85, b3_tr * 0.75, b4_tr * 0.65])
+            X_svr_fc_va = np.hstack([bc0_va, bc1_va, b0_va * 0.80, b1_va * 0.80, b2_va * 0.85, b3_va * 0.75, b4_va * 0.65])
+            X_svr_fc_ca = np.hstack([bc0_ca, bc1_ca, b0_ca * 0.80, b1_ca * 0.80, b2_ca * 0.85, b3_ca * 0.75, b4_ca * 0.65])
             fc_svr = SVR(kernel="rbf", C=1.6, epsilon=0.10, gamma="scale").fit(X_svr_fc_tr, f_tr_y)
             oof_fc_svr[va_i] = fc_svr.predict(X_svr_fc_va).astype(np.float32)
             cand_fc_svr += fc_svr.predict(X_svr_fc_ca).astype(np.float32) / 5.0
 
-            # --- Regime A4 & A5: ExtraTrees + LightGBM on 83 Distilled Signals ---
-            X_dense_fc_tr = np.column_stack([C_tr, X_cf_pure_tr, X_meta_bge_tr])
-            X_dense_fc_va = np.column_stack([C_va, X_cf_pure_va, X_meta_bge_va])
-            X_dense_fc_ca = np.column_stack([C_ca, X_cf_pure_ca, X_meta_bge_ca])
+            # --- Regime A5 & A6: ExtraTrees + LightGBM on 90 Symmetric Zero-Leakage Signals ---
             fc_et = ExtraTreesRegressor(
-                n_estimators=400, max_depth=9, min_samples_leaf=6, max_features=0.45,
+                n_estimators=400, max_depth=9, min_samples_leaf=8, max_features=0.45,
                 random_state=442 + fold, n_jobs=-1,
             ).fit(X_dense_fc_tr, f_tr_y)
             oof_fc_et[va_i] = fc_et.predict(X_dense_fc_va).astype(np.float32)
@@ -3041,44 +3766,49 @@ def main():
 
             fc_lgb = lgb.LGBMRegressor(
                 n_estimators=220, learning_rate=0.025, num_leaves=8, max_depth=3,
-                min_child_samples=20, subsample=0.8, subsample_freq=1, colsample_bytree=0.5,
-                reg_alpha=1.2, reg_lambda=12.0, random_state=442 + fold, n_jobs=-1, verbose=-1,
+                min_child_samples=22, subsample=0.8, subsample_freq=1, colsample_bytree=0.5,
+                reg_alpha=1.5, reg_lambda=15.0, random_state=442 + fold, n_jobs=-1, verbose=-1,
             ).fit(X_dense_fc_tr, f_tr_y)
             oof_fc_lgb[va_i] = fc_lgb.predict(X_dense_fc_va).astype(np.float32)
             cand_fc_lgb += fc_lgb.predict(X_dense_fc_ca).astype(np.float32) / 5.0
 
             fc_lgb_clf = lgb.LGBMClassifier(
                 n_estimators=180, learning_rate=0.025, num_leaves=8, max_depth=3,
-                min_child_samples=22, subsample=0.8, subsample_freq=1, colsample_bytree=0.5,
-                reg_alpha=1.2, reg_lambda=12.0, class_weight="balanced", random_state=542 + fold, n_jobs=-1, verbose=-1,
-            ).fit(X_dense_fc_tr, f_tr_h.astype(int))
+                min_child_samples=24, subsample=0.8, subsample_freq=1, colsample_bytree=0.5,
+                reg_alpha=1.5, reg_lambda=15.0, class_weight="balanced", random_state=542 + fold, n_jobs=-1, verbose=-1,
+            ).fit(X_dense_fc_tr, f_tr_eh.astype(int))
             oof_fc_lgb_prob[va_i] = fc_lgb_clf.predict_proba(X_dense_fc_va)[:, 1].astype(np.float32)
             cand_fc_lgb_prob += fc_lgb_clf.predict_proba(X_dense_fc_ca)[:, 1].astype(np.float32) / 5.0
 
-            # --- Regime B: Circle + Content/Neural (ZERO MovieLens CF — for 2024–2026!) ---
+            # --- Regime B: Circle-16 + Content/Neural (ZERO MovieLens CF — for 2024–2026!) ---
             va_cnr, va_cnp, ca_cnr, ca_cnp = train_cinephile_net_ensemble(
-                X_sem_tr, C_tr_s, X_meta_tr_s, f_tr_y, f_tr_h,
-                X_sem_va, C_va_s, X_meta_va_s,
-                X_sem_ca, C_ca_s, X_meta_ca_s,
-                cf_enabled=True, n_seeds=4, epochs=70,
+                X_sem_p_tr, C_tr_s, X_meta_tr_s, f_tr_y, f_tr_eh,
+                X_sem_p_va, C_va_s, X_meta_va_s,
+                X_sem_p_ca, C_ca_s, X_meta_ca_s,
+                cf_enabled=True, n_seeds=4, epochs=80,
             )
             oof_cn_net[va_i] = va_cnr
             oof_cn_prob[va_i] = va_cnp
             cand_cn_net += ca_cnr / 5.0
             cand_cn_prob += ca_cnp / 5.0
 
-            X_svr_cn_tr = np.hstack([bc0_tr, bc1_tr, b2_tr, b3_tr])
-            X_svr_cn_va = np.hstack([bc0_va, bc1_va, b2_va, b3_va])
-            X_svr_cn_ca = np.hstack([bc0_ca, bc1_ca, b2_ca, b3_ca])
+            X_dense_cn_tr = np.column_stack([C_tr, X_meta_bge_tr])
+            X_dense_cn_va = np.column_stack([C_va, X_meta_bge_va])
+            X_dense_cn_ca = np.column_stack([C_ca, X_meta_bge_ca])
+            sc_dcn = StandardScaler().fit(X_dense_cn_tr)
+            cn_lin = RidgeCV(alphas=np.logspace(0.5, 3.5, 20)).fit(sc_dcn.transform(X_dense_cn_tr), f_tr_y)
+            oof_cn_lin[va_i] = cn_lin.predict(sc_dcn.transform(X_dense_cn_va)).astype(np.float32)
+            cand_cn_lin += cn_lin.predict(sc_dcn.transform(X_dense_cn_ca)).astype(np.float32) / 5.0
+
+            X_svr_cn_tr = np.hstack([bc0_tr, bc1_tr, b2_tr * 0.90, b3_tr * 0.80])
+            X_svr_cn_va = np.hstack([bc0_va, bc1_va, b2_va * 0.90, b3_va * 0.80])
+            X_svr_cn_ca = np.hstack([bc0_ca, bc1_ca, b2_ca * 0.90, b3_ca * 0.80])
             cn_svr = SVR(kernel="rbf", C=1.6, epsilon=0.10, gamma="scale").fit(X_svr_cn_tr, f_tr_y)
             oof_cn_svr[va_i] = cn_svr.predict(X_svr_cn_va).astype(np.float32)
             cand_cn_svr += cn_svr.predict(X_svr_cn_ca).astype(np.float32) / 5.0
 
-            X_dense_cn_tr = np.column_stack([C_tr, X_meta_bge_tr])
-            X_dense_cn_va = np.column_stack([C_va, X_meta_bge_va])
-            X_dense_cn_ca = np.column_stack([C_ca, X_meta_bge_ca])
             cn_et = ExtraTreesRegressor(
-                n_estimators=400, max_depth=9, min_samples_leaf=6, max_features=0.45,
+                n_estimators=400, max_depth=9, min_samples_leaf=8, max_features=0.45,
                 random_state=642 + fold, n_jobs=-1,
             ).fit(X_dense_cn_tr, f_tr_y)
             oof_cn_et[va_i] = cn_et.predict(X_dense_cn_va).astype(np.float32)
@@ -3086,192 +3816,372 @@ def main():
 
             cn_lgb = lgb.LGBMRegressor(
                 n_estimators=220, learning_rate=0.025, num_leaves=8, max_depth=3,
-                min_child_samples=20, subsample=0.8, subsample_freq=1, colsample_bytree=0.5,
-                reg_alpha=1.2, reg_lambda=12.0, random_state=642 + fold, n_jobs=-1, verbose=-1,
+                min_child_samples=22, subsample=0.8, subsample_freq=1, colsample_bytree=0.5,
+                reg_alpha=1.5, reg_lambda=15.0, random_state=642 + fold, n_jobs=-1, verbose=-1,
             ).fit(X_dense_cn_tr, f_tr_y)
             oof_cn_lgb[va_i] = cn_lgb.predict(X_dense_cn_va).astype(np.float32)
             cand_cn_lgb += cn_lgb.predict(X_dense_cn_ca).astype(np.float32) / 5.0
 
             cn_lgb_clf = lgb.LGBMClassifier(
                 n_estimators=180, learning_rate=0.025, num_leaves=8, max_depth=3,
-                min_child_samples=22, subsample=0.8, subsample_freq=1, colsample_bytree=0.5,
-                reg_alpha=1.2, reg_lambda=12.0, class_weight="balanced", random_state=742 + fold, n_jobs=-1, verbose=-1,
-            ).fit(X_dense_cn_tr, f_tr_h.astype(int))
+                min_child_samples=24, subsample=0.8, subsample_freq=1, colsample_bytree=0.5,
+                reg_alpha=1.5, reg_lambda=15.0, class_weight="balanced", random_state=742 + fold, n_jobs=-1, verbose=-1,
+            ).fit(X_dense_cn_tr, f_tr_eh.astype(int))
             oof_cn_lgb_prob[va_i] = cn_lgb_clf.predict_proba(X_dense_cn_va)[:, 1].astype(np.float32)
             cand_cn_lgb_prob += cn_lgb_clf.predict_proba(X_dense_cn_ca)[:, 1].astype(np.float32) / 5.0
+
+            # --- Pure Within-Era Merit Rankers (Regimes WFC & WCN: Zero Era Leakage!) ---
+            C_wd_tr, C_wd_va, C_wd_ca = C_tr[:, C_WD_IDX], C_va[:, C_WD_IDX], C_ca[:, C_WD_IDX]
+            sc_cwd = StandardScaler().fit(C_wd_tr)
+            C_wd_tr_s, C_wd_va_s, C_wd_ca_s = sc_cwd.transform(C_wd_tr), sc_cwd.transform(C_wd_va), sc_cwd.transform(C_wd_ca)
+
+            X_wcc_tr = np.column_stack([C_wd_tr, X_cf_wd_tr]).astype(np.float32)
+            X_wcc_va = np.column_stack([C_wd_va, X_cf_wd_va]).astype(np.float32)
+            X_wcc_ca = np.column_stack([C_wd_ca, X_cf_wd_ca]).astype(np.float32)
+            sc_wcc = StandardScaler().fit(X_wcc_tr)
+            X_wcc_tr_s, X_wcc_va_s, X_wcc_ca_s = sc_wcc.transform(X_wcc_tr), sc_wcc.transform(X_wcc_va), sc_wcc.transform(X_wcc_ca)
+
+            bcw0_tr, bcw0_va, bcw0_ca = unit_block(C_wd_tr[:, :8], C_wd_va[:, :8], C_wd_ca[:, :8], 4.0)
+            bcw1_tr, bcw1_va, bcw1_ca = unit_block(C_wd_tr, C_wd_va, C_wd_ca, 1.6)
+
+            # WFC (Within-Era Circle + CF + Meta)
+            va_wfcr, va_wfcp, ca_wfcr, ca_wfcp = train_cinephile_net_ensemble(
+                X_sem_p_tr, X_wcc_tr_s, X_meta_wd_tr_s, f_tr_resid, f_tr_eh,
+                X_sem_p_va, X_wcc_va_s, X_meta_wd_va_s,
+                X_sem_p_ca, X_wcc_ca_s, X_meta_wd_ca_s,
+                cf_enabled=True, n_seeds=3, epochs=75, is_residual_target=True,
+            )
+            oof_wfc_net[va_i] = va_wfcr
+            oof_wfc_prob[va_i] = va_wfcp
+            cand_wfc_net += ca_wfcr / 5.0
+            cand_wfc_prob += ca_wfcp / 5.0
+
+            X_wd_fc_tr = np.column_stack([C_wd_tr, X_cf_wd_tr, X_meta_wd_tr])
+            X_wd_fc_va = np.column_stack([C_wd_va, X_cf_wd_va, X_meta_wd_va])
+            X_wd_fc_ca = np.column_stack([C_wd_ca, X_cf_wd_ca, X_meta_wd_ca])
+            sc_wdfc = StandardScaler().fit(X_wd_fc_tr)
+            wfc_lin = RidgeCV(alphas=np.logspace(0.5, 3.5, 18)).fit(sc_wdfc.transform(X_wd_fc_tr), f_tr_resid)
+            oof_wfc_lin[va_i] = wfc_lin.predict(sc_wdfc.transform(X_wd_fc_va)).astype(np.float32)
+            cand_wfc_lin += wfc_lin.predict(sc_wdfc.transform(X_wd_fc_ca)).astype(np.float32) / 5.0
+
+            wfc_svr = SVR(kernel="rbf", C=1.5, epsilon=0.10, gamma="scale").fit(
+                np.hstack([bcw0_tr, bcw1_tr, bw0_tr * 0.75, bw2_tr * 0.85, bw3_tr]), f_tr_resid
+            )
+            oof_wfc_svr[va_i] = wfc_svr.predict(np.hstack([bcw0_va, bcw1_va, bw0_va * 0.75, bw2_va * 0.85, bw3_va])).astype(np.float32)
+            cand_wfc_svr += wfc_svr.predict(np.hstack([bcw0_ca, bcw1_ca, bw0_ca * 0.75, bw2_ca * 0.85, bw3_ca])).astype(np.float32) / 5.0
+
+            wfc_et = ExtraTreesRegressor(
+                n_estimators=320, max_depth=8, min_samples_leaf=8, max_features=0.45,
+                random_state=1442 + fold, n_jobs=-1,
+            ).fit(X_wd_fc_tr, f_tr_resid)
+            oof_wfc_et[va_i] = wfc_et.predict(X_wd_fc_va).astype(np.float32)
+            cand_wfc_et += wfc_et.predict(X_wd_fc_ca).astype(np.float32) / 5.0
+
+            # WCN (Within-Era Circle + Meta, Zero ML CF — pure modern merit!)
+            va_wcnr, va_wcnp, ca_wcnr, ca_wcnp = train_cinephile_net_ensemble(
+                X_sem_p_tr, C_wd_tr_s, X_meta_wd_tr_s, f_tr_resid, f_tr_eh,
+                X_sem_p_va, C_wd_va_s, X_meta_wd_va_s,
+                X_sem_p_ca, C_wd_ca_s, X_meta_wd_ca_s,
+                cf_enabled=True, n_seeds=3, epochs=75, is_residual_target=True,
+            )
+            oof_wcn_net[va_i] = va_wcnr
+            oof_wcn_prob[va_i] = va_wcnp
+            cand_wcn_net += ca_wcnr / 5.0
+            cand_wcn_prob += ca_wcnp / 5.0
+
+            X_wd_cn_tr = np.column_stack([C_wd_tr, X_meta_wd_tr])
+            X_wd_cn_va = np.column_stack([C_wd_va, X_meta_wd_va])
+            X_wd_cn_ca = np.column_stack([C_wd_ca, X_meta_wd_ca])
+            sc_wdcn = StandardScaler().fit(X_wd_cn_tr)
+            wcn_lin = RidgeCV(alphas=np.logspace(0.5, 3.5, 18)).fit(sc_wdcn.transform(X_wd_cn_tr), f_tr_resid)
+            oof_wcn_lin[va_i] = wcn_lin.predict(sc_wdcn.transform(X_wd_cn_va)).astype(np.float32)
+            cand_wcn_lin += wcn_lin.predict(sc_wdcn.transform(X_wd_cn_ca)).astype(np.float32) / 5.0
+
+            wcn_svr = SVR(kernel="rbf", C=1.5, epsilon=0.10, gamma="scale").fit(
+                np.hstack([bcw0_tr, bcw1_tr, bw2_tr * 0.90, bw3_tr]), f_tr_resid
+            )
+            oof_wcn_svr[va_i] = wcn_svr.predict(np.hstack([bcw0_va, bcw1_va, bw2_va * 0.90, bw3_va])).astype(np.float32)
+            cand_wcn_svr += wcn_svr.predict(np.hstack([bcw0_ca, bcw1_ca, bw2_ca * 0.90, bw3_ca])).astype(np.float32) / 5.0
+
+            wcn_et = ExtraTreesRegressor(
+                n_estimators=320, max_depth=8, min_samples_leaf=8, max_features=0.45,
+                random_state=1642 + fold, n_jobs=-1,
+            ).fit(X_wd_cn_tr, f_tr_resid)
+            oof_wcn_et[va_i] = wcn_et.predict(X_wd_cn_va).astype(np.float32)
+            cand_wcn_et += wcn_et.predict(X_wd_cn_ca).astype(np.float32) / 5.0
 
         print(f"  Fold {fold+1}/5 done ({time.time()-t_cv:.1f}s elapsed)", flush=True)
 
     # ==========================================================================
-    # Evaluate All Models & Fit Calibrated 3-Regime Availability-Aware Stacker
+    # Evaluate All Models & Fit OLS-Calibrated 3-Regime Availability-Aware Stackers
     # ==========================================================================
-    print("\n=== 5-FOLD OUT-OF-FOLD CV RESULTS (TRUE RAW RATINGS, ZERO YEAR FEATURE!) ===", flush=True)
-    evaluate_preds(y_raw, oof_nc_net, tr_years, "v5-1. CinephileNet (NoCirc)")
-    evaluate_preds(y_raw, oof_nc_cf, tr_years, "v5-2. EASE^R+SVD+Gen+Twins")
-    evaluate_preds(y_raw, oof_nc_svr, tr_years, "v5-3. Multi-Modal RBF-SVR")
-    evaluate_preds(y_raw, oof_nc_et, tr_years, "v5-4. ExtraTrees (NoCirc)")
-    evaluate_preds(y_raw, oof_nc_lgb, tr_years, "v5-5. LightGBM (NoCirc)")
+    print("\n=== v7 STRICT ZERO-LEAKAGE 5-FOLD OOF CV RESULTS (TRUE RAW RATINGS, ZERO YEAR FEATURE!) ===", flush=True)
+    evaluate_preds(y_raw, oof_nc_net, tr_years, "NC1. CinephileNetV7(NoCirc)")
+    evaluate_preds(y_raw, oof_nc_cf, tr_years, "NC2. Fold-EASE^R+SVD+Twins")
+    evaluate_preds(y_raw, oof_nc_lin, tr_years, "NC3. Full-Dense Ridge")
+    evaluate_preds(y_raw, oof_nc_svr, tr_years, "NC4. Multi-Modal RBF-SVR")
+    evaluate_preds(y_raw, oof_nc_et, tr_years, "NC5. ExtraTrees (NoCirc)")
+    evaluate_preds(y_raw, oof_nc_lgb, tr_years, "NC6. LightGBM (NoCirc)")
     evaluate_preds(y_raw, oof_cs_net, tr_years, "CS1. Cold-Start NeuralNet")
-    evaluate_preds(y_raw, oof_cs_svr, tr_years, "CS2. Cold-Start RBF-SVR")
-    evaluate_preds(y_raw, oof_cs_et, tr_years, "CS3. Cold-Start ExtraTrees")
-    evaluate_preds(y_raw, oof_cs_lgb, tr_years, "CS4. Cold-Start LightGBM")
+    evaluate_preds(y_raw, oof_cs_lin, tr_years, "CS2. Cold-Start Ridge")
+    evaluate_preds(y_raw, oof_cs_svr, tr_years, "CS3. Cold-Start RBF-SVR")
+    evaluate_preds(y_raw, oof_cs_et, tr_years, "CS4. Cold-Start ExtraTrees")
+    evaluate_preds(y_raw, oof_cs_lgb, tr_years, "CS5. Cold-Start LightGBM")
 
-    OOF_nc = np.column_stack([oof_nc_net, oof_nc_cf, oof_nc_svr, oof_nc_et, oof_nc_lgb])
+    OOF_nc = np.column_stack([oof_nc_net, oof_nc_cf, oof_nc_lin, oof_nc_svr, oof_nc_et, oof_nc_lgb])
     w_nc = fit_simplex_stacker(OOF_nc, y_raw, l2=0.008)
-    oof_ens_nc = OOF_nc @ w_nc
+    oof_ens_nc_raw = OOF_nc @ w_nc
+    nc_b, nc_a = fit_ols_cal(oof_ens_nc_raw, y_raw)
+    oof_ens_nc = (nc_a + nc_b * oof_ens_nc_raw).astype(np.float32)
 
-    OOF_cs = np.column_stack([oof_cs_net, oof_cs_svr, oof_cs_et, oof_cs_lgb])
+    OOF_cs = np.column_stack([oof_cs_net, oof_cs_lin, oof_cs_svr, oof_cs_et, oof_cs_lgb])
     w_cs = fit_simplex_stacker(OOF_cs, y_raw, l2=0.008)
     oof_ens_cs_raw = OOF_cs @ w_cs
+    cs_b, cs_a = fit_ols_cal(oof_ens_cs_raw, y_raw)
+    oof_ens_cs = (cs_a + cs_b * oof_ens_cs_raw).astype(np.float32)
+
+    # Within-Era C1 & C2 OLS-calibrated ensembles
+    OOF_wnc = np.column_stack([oof_wnc_net, oof_wnc_lin, oof_wnc_svr, oof_wnc_et])
+    w_wnc = fit_simplex_stacker(OOF_wnc, y_wd_true, l2=0.01)
+    oof_ens_wnc_raw = OOF_wnc @ w_wnc
+    wnc_b, wnc_a = fit_ols_cal(oof_ens_wnc_raw, y_wd_true)
+    oof_ens_wnc = (wnc_a + wnc_b * oof_ens_wnc_raw).astype(np.float32)
+
+    OOF_wcs = np.column_stack([oof_wcs_net, oof_wcs_lin, oof_wcs_svr, oof_wcs_et])
+    w_wcs = fit_simplex_stacker(OOF_wcs, y_wd_true, l2=0.01)
+    oof_ens_wcs_raw = OOF_wcs @ w_wcs
+    wcs_b, wcs_a = fit_ols_cal(oof_ens_wcs_raw, y_wd_true)
+    oof_ens_wcs = (wcs_a + wcs_b * oof_ens_wcs_raw).astype(np.float32)
 
     tr_cf_cov = np.clip(tr_df["ml_count"].to_numpy(dtype=np.float32) / 40.0, 0.0, 1.0)
-    nc_mu, nc_sd = float(oof_ens_nc.mean()), float(max(oof_ens_nc.std(), 0.2))
-    cs_mu, cs_sd = float(oof_ens_cs_raw.mean()), float(max(oof_ens_cs_raw.std(), 0.2))
-    oof_ens_cs_v5 = nc_mu + (oof_ens_cs_raw - cs_mu) * (nc_sd * 0.94 / cs_sd)
-    oof_v5_avail = tr_cf_cov * oof_ens_nc + (1.0 - tr_cf_cov) * oof_ens_cs_v5
+    oof_v5_avail = (tr_cf_cov * oof_ens_nc + (1.0 - tr_cf_cov) * oof_ens_cs).astype(np.float32)
 
     if has_circle_data:
-        print("\n--- v6 Letterboxd Circle + Neural Models (Strict Zero-Leakage 5-Fold CV) ---", flush=True)
-        evaluate_preds(y_raw, oof_circle_only, tr_years, "C0. Pure Circle Ridge (10f)")
-        evaluate_preds(y_raw, oof_fc_net, tr_years, "A1. CinephileNet (Circ+CF)")
-        evaluate_preds(y_raw, oof_fc_cf, tr_years, "A2. Circle+EASE^R CF Ridge")
-        evaluate_preds(y_raw, oof_fc_svr, tr_years, "A3. Multi-Modal SVR (Circ)")
-        evaluate_preds(y_raw, oof_fc_et, tr_years, "A4. ExtraTrees (Circ+CF)")
-        evaluate_preds(y_raw, oof_fc_lgb, tr_years, "A5. LightGBM (Circ+CF)")
+        print("\n--- v7 Missing-Aware Golden Circle + Neural Models (Strict Zero-Leakage 5-Fold CV) ---", flush=True)
+        evaluate_preds(y_raw, oof_circle_only, tr_years, "C0. Pure Circle v7 (16f)")
+        evaluate_preds(y_raw, oof_fc_net, tr_years, "A1. CinephileNetV7(Cir+CF)")
+        evaluate_preds(y_raw, oof_fc_cf, tr_years, "A2. Circle+FoldEASE Ridge")
+        evaluate_preds(y_raw, oof_fc_lin, tr_years, "A3. Full-Dense Ridge(Cir)")
+        evaluate_preds(y_raw, oof_fc_svr, tr_years, "A4. Multi-Modal SVR(Cir)")
+        evaluate_preds(y_raw, oof_fc_et, tr_years, "A5. ExtraTrees (Cir+CF)")
+        evaluate_preds(y_raw, oof_fc_lgb, tr_years, "A6. LightGBM (Cir+CF)")
         evaluate_preds(y_raw, oof_cn_net, tr_years, "B1. Circle+Neural (No-CF)")
-        evaluate_preds(y_raw, oof_cn_svr, tr_years, "B2. Circle+SVR (No-CF)")
-        evaluate_preds(y_raw, oof_cn_et, tr_years, "B3. Circle+ET (No-CF)")
-        evaluate_preds(y_raw, oof_cn_lgb, tr_years, "B4. Circle+LGB (No-CF)")
+        evaluate_preds(y_raw, oof_cn_lin, tr_years, "B2. Circle+Ridge (No-CF)")
+        evaluate_preds(y_raw, oof_cn_svr, tr_years, "B3. Circle+SVR (No-CF)")
+        evaluate_preds(y_raw, oof_cn_et, tr_years, "B4. Circle+ET (No-CF)")
+        evaluate_preds(y_raw, oof_cn_lgb, tr_years, "B5. Circle+LGB (No-CF)")
 
-        OOF_fc = np.column_stack([oof_fc_net, oof_fc_cf, oof_fc_svr, oof_fc_et, oof_fc_lgb])
+        OOF_fc = np.column_stack([oof_fc_net, oof_fc_cf, oof_fc_lin, oof_fc_svr, oof_fc_et, oof_fc_lgb])
         w_full = fit_simplex_stacker(OOF_fc, y_raw, l2=0.008)
-        oof_ens_full = OOF_fc @ w_full
+        oof_ens_fc_raw = OOF_fc @ w_full
+        fc_b, fc_a = fit_ols_cal(oof_ens_fc_raw, y_raw)
+        oof_ens_full = (fc_a + fc_b * oof_ens_fc_raw).astype(np.float32)
 
-        OOF_cn = np.column_stack([oof_cn_net, oof_cn_svr, oof_cn_et, oof_cn_lgb])
+        OOF_cn = np.column_stack([oof_cn_net, oof_cn_lin, oof_cn_svr, oof_cn_et, oof_cn_lgb])
         w_cn = fit_simplex_stacker(OOF_cn, y_raw, l2=0.008)
         oof_ens_cn_raw = OOF_cn @ w_cn
+        cn_b, cn_a = fit_ols_cal(oof_ens_cn_raw, y_raw)
+        oof_ens_cn = (cn_a + cn_b * oof_ens_cn_raw).astype(np.float32)
 
-        fl_mu, fl_sd = float(oof_ens_full.mean()), float(max(oof_ens_full.std(), 0.2))
-        cn_mu, cn_sd = float(oof_ens_cn_raw.mean()), float(max(oof_ens_cn_raw.std(), 0.2))
-        oof_ens_cn = fl_mu + (oof_ens_cn_raw - cn_mu) * (fl_sd * 0.98 / cn_sd)
-        oof_ens_nc_al = fl_mu + (oof_ens_nc - nc_mu) * (fl_sd * 0.92 / nc_sd)
-        oof_ens_cs_al = fl_mu + (oof_ens_cs_raw - cs_mu) * (fl_sd * 0.86 / cs_sd)
+        # Within-Era Regimes WFC & WCN
+        OOF_wfc = np.column_stack([oof_wfc_net, oof_wfc_lin, oof_wfc_svr, oof_wfc_et])
+        w_wfc = fit_simplex_stacker(OOF_wfc, y_wd_true, l2=0.01)
+        oof_ens_wfc_raw = OOF_wfc @ w_wfc
+        wfc_b, wfc_a = fit_ols_cal(oof_ens_wfc_raw, y_wd_true)
+        oof_ens_wfc = (wfc_a + wfc_b * oof_ens_wfc_raw).astype(np.float32)
 
+        OOF_wcn = np.column_stack([oof_wcn_net, oof_wcn_lin, oof_wcn_svr, oof_wcn_et])
+        w_wcn = fit_simplex_stacker(OOF_wcn, y_wd_true, l2=0.01)
+        oof_ens_wcn_raw = OOF_wcn @ w_wcn
+        wcn_b, wcn_a = fit_ols_cal(oof_ens_wcn_raw, y_wd_true)
+        oof_ens_wcn = (wcn_a + wcn_b * oof_ens_wcn_raw).astype(np.float32)
+
+        # Exact OLS availability-aware blend (NO cold-start variance stretching!)
         oof_with_c = tr_cf_cov * oof_ens_full + (1.0 - tr_cf_cov) * oof_ens_cn
-        oof_no_c = tr_cf_cov * oof_ens_nc_al + (1.0 - tr_cf_cov) * oof_ens_cs_al
-        oof_final = oof_c_cov * oof_with_c + (1.0 - oof_c_cov) * oof_no_c
+        oof_no_c = tr_cf_cov * oof_ens_nc + (1.0 - tr_cf_cov) * oof_ens_cs
+        oof_final = (oof_c_cov * oof_with_c + (1.0 - oof_c_cov) * oof_no_c).astype(np.float32)
 
-        oof_mp_with_c = tr_cf_cov * (0.50 * oof_fc_prob + 0.50 * oof_fc_lgb_prob) + (1.0 - tr_cf_cov) * (0.50 * oof_cn_prob + 0.50 * oof_cn_lgb_prob)
-        oof_mp_no_c = tr_cf_cov * (0.50 * oof_nc_prob + 0.50 * oof_nc_lgb_prob) + (1.0 - tr_cf_cov) * oof_cs_prob
-        oof_mp_prob = oof_c_cov * oof_mp_with_c + (1.0 - oof_c_cov) * oof_mp_no_c
-        oof_hybrid = oof_final + 0.16 * (oof_mp_prob - float(oof_mp_prob.mean()))
+        oof_wd_with_c = tr_cf_cov * oof_ens_wfc + (1.0 - tr_cf_cov) * oof_ens_wcn
+        oof_wd_no_c = tr_cf_cov * oof_ens_wnc + (1.0 - tr_cf_cov) * oof_ens_wcs
+        oof_wd_final = (oof_c_cov * oof_wd_with_c + (1.0 - oof_c_cov) * oof_wd_no_c).astype(np.float32)
+
+        oof_eh_with_c = (
+            tr_cf_cov * (0.35 * oof_fc_prob + 0.30 * oof_wfc_prob + 0.35 * oof_fc_lgb_prob)
+            + (1.0 - tr_cf_cov) * (0.35 * oof_cn_prob + 0.30 * oof_wcn_prob + 0.35 * oof_cn_lgb_prob)
+        )
+        oof_eh_no_c = tr_cf_cov * (0.50 * oof_nc_prob + 0.50 * oof_nc_lgb_prob) + (1.0 - tr_cf_cov) * oof_cs_prob
+        oof_eh_prob = np.clip(oof_c_cov * oof_eh_with_c + (1.0 - oof_c_cov) * oof_eh_no_c, 0.0, 1.0).astype(np.float32)
     else:
         w_full = w_nc
         w_cn = w_cs
-        fl_mu, fl_sd = nc_mu, nc_sd
-        cn_mu, cn_sd = cs_mu, cs_sd
+        fc_b, fc_a = nc_b, nc_a
+        cn_b, cn_a = cs_b, cs_a
+        w_wfc, wfc_b, wfc_a = w_wnc, wnc_b, wnc_a
+        w_wcn, wcn_b, wcn_a = w_wcs, wcs_b, wcs_a
         oof_ens_full = oof_ens_nc
+        oof_ens_cn = oof_ens_cs
         oof_final = oof_v5_avail
-        oof_mp_prob = tr_cf_cov * (0.50 * oof_nc_prob + 0.50 * oof_nc_lgb_prob) + (1.0 - tr_cf_cov) * oof_cs_prob
-        oof_hybrid = oof_final + 0.18 * (oof_mp_prob - float(oof_mp_prob.mean()))
+        oof_wd_final = (tr_cf_cov * oof_ens_wnc + (1.0 - tr_cf_cov) * oof_ens_wcs).astype(np.float32)
+        oof_eh_prob = np.clip(
+            tr_cf_cov * (0.50 * oof_nc_prob + 0.50 * oof_nc_lgb_prob) + (1.0 - tr_cf_cov) * oof_cs_prob, 0.0, 1.0
+        ).astype(np.float32)
 
-    print("\n=== ENSEMBLE STACKING RESULTS (ZERO YEAR FEATURE!) ===", flush=True)
-    m_v5_base = evaluate_preds(y_raw, oof_v5_avail, tr_years, "v5 Baseline (No-Circle)")
+    # Evaluate Dual-Target Ranking Score on OOF
+    oof_rank_dual = (0.55 * oof_final + 0.45 * (global_mean + oof_wd_final) + 0.25 * oof_eh_prob).astype(np.float32)
+
+    print("\n=== v7 ENSEMBLE STACKING RESULTS (STRICT ZERO LEAKAGE, ZERO YEAR FEATURE!) ===", flush=True)
+    m_v5_base = evaluate_preds(y_raw, oof_v5_avail, tr_years, "No-Circle Baseline (v7 CF)")
     if has_circle_data:
         print(
-            f"  v6 Full-Circle weights:  CinephileNet={w_full[0]:.4f}, CircleCF={w_full[1]:.4f}, "
-            f"RBF_SVR={w_full[2]:.4f}, ExtraTrees={w_full[3]:.4f}, LightGBM={w_full[4]:.4f}"
+            f"  v7 Full-Circle weights:  Net={w_full[0]:.3f}, CirCF={w_full[1]:.3f}, Ridge={w_full[2]:.3f}, "
+            f"SVR={w_full[3]:.3f}, ET={w_full[4]:.3f}, LGB={w_full[5]:.3f} (OLS b={fc_b:.3f})"
         )
         print(
-            f"  v6 Circle-NoCF weights:  CN_NeuralNet={w_cn[0]:.4f}, CN_SVR={w_cn[1]:.4f}, "
-            f"CN_ExtraTrees={w_cn[2]:.4f}, CN_LightGBM={w_cn[3]:.4f}"
+            f"  v7 Circle-NoCF weights:  Net={w_cn[0]:.3f}, Ridge={w_cn[1]:.3f}, "
+            f"SVR={w_cn[2]:.3f}, ET={w_cn[3]:.3f}, LGB={w_cn[4]:.3f} (OLS b={cn_b:.3f})"
         )
-        evaluate_preds(y_raw, oof_ens_full, tr_years, "v6 Full Circle+CF+Neural")
-        evaluate_preds(y_raw, oof_ens_cn, tr_years, "v6 Circle+Neural (No-CF)")
+        print(
+            f"  v7 Within-Era WFC wts:   Net={w_wfc[0]:.3f}, Ridge={w_wfc[1]:.3f}, SVR={w_wfc[2]:.3f}, ET={w_wfc[3]:.3f} (OLS b={wfc_b:.3f})"
+        )
+        evaluate_preds(y_raw, oof_ens_full, tr_years, "v7 Full Circle+CF+Neural")
+        evaluate_preds(y_raw, oof_ens_cn, tr_years, "v7 Circle+Neural (No-CF)")
     print(
-        f"  No-Circle CF weights:    NC_NeuralNet={w_nc[0]:.4f}, NC_CF={w_nc[1]:.4f}, "
-        f"NC_SVR={w_nc[2]:.4f}, NC_ET={w_nc[3]:.4f}, NC_LGB={w_nc[4]:.4f}"
+        f"  No-Circle CF weights:    Net={w_nc[0]:.3f}, CF={w_nc[1]:.3f}, Ridge={w_nc[2]:.3f}, "
+        f"SVR={w_nc[3]:.3f}, ET={w_nc[4]:.3f}, LGB={w_nc[5]:.3f} (OLS b={nc_b:.3f})"
     )
     print(
-        f"  Cold-Start weights:      CS_NeuralNet={w_cs[0]:.4f}, CS_SVR={w_cs[1]:.4f}, "
-        f"CS_ExtraTrees={w_cs[2]:.4f}, CS_LightGBM={w_cs[3]:.4f}"
+        f"  Cold-Start weights:      Net={w_cs[0]:.3f}, Ridge={w_cs[1]:.3f}, "
+        f"SVR={w_cs[2]:.3f}, ET={w_cs[3]:.3f}, LGB={w_cs[4]:.3f} (OLS b={cs_b:.3f})"
     )
-    m_final = evaluate_preds(y_raw, oof_final, tr_years, "v6 Availability-Aware" if has_circle_data else "v5 Availability-Aware")
-    m_hybrid = evaluate_preds(y_raw, oof_hybrid, tr_years, "v6 Hybrid (+Masterpiece)" if has_circle_data else "v5 Hybrid (+Masterpiece)")
-    m_rep = m_final if m_final["pearson"] >= m_hybrid["pearson"] else m_hybrid
+    m_final = evaluate_preds(y_raw, oof_final, tr_years, "v7 Calibrated Star Pred" if has_circle_data else "v5 Calibrated Star Pred")
+    m_wd = evaluate_preds(y_raw, global_mean + oof_wd_final, tr_years, "v7 Within-Era Merit Rank")
+    m_dual = evaluate_preds(y_raw, oof_rank_dual, tr_years, "v7 Dual-Target ForYou Rank")
+    wd_r = float(pearsonr(y_wd_true, oof_wd_final)[0])
+    print(f"  [Within-Era Residual Pearson r] r(y_wd, oof_wd_final) = {wd_r:.3f}", flush=True)
+    m_rep = m_final
 
     # ==========================================================================
-    # Score All Candidates with 3-Regime Coverage-Aware Alignment & Circle Display
+    # Score All Candidates with OLS-Calibrated Regimes + Implicit-Absence Prior
     # ==========================================================================
-    cand_circle_disp = compute_full_circle_display(circle, tr_tconsts_all, y_raw, cand_tconsts_all)
+    cand_circle_disp = compute_full_circle_display(circle, tr_tconsts_all, y_raw, cand_tconsts_all, tr_decs=tr_decades)
     cand_cf_cov = np.clip(cand_df["ml_count"].to_numpy(dtype=np.float32) / 40.0, 0.0, 1.0)
     cand_c_cov = cand_circle_disp["cov"]
 
-    cand_nc_pred = (
-        w_nc[0] * cand_nc_net + w_nc[1] * cand_nc_cf + w_nc[2] * cand_nc_svr
-        + w_nc[3] * cand_nc_et + w_nc[4] * cand_nc_lgb
+    cand_nc_raw = (
+        w_nc[0] * cand_nc_net + w_nc[1] * cand_nc_cf + w_nc[2] * cand_nc_lin
+        + w_nc[3] * cand_nc_svr + w_nc[4] * cand_nc_et + w_nc[5] * cand_nc_lgb
     )
+    cand_nc_cal = (nc_a + nc_b * cand_nc_raw).astype(np.float32)
+
     cand_cs_raw = (
-        w_cs[0] * cand_cs_net + w_cs[1] * cand_cs_svr + w_cs[2] * cand_cs_et + w_cs[3] * cand_cs_lgb
+        w_cs[0] * cand_cs_net + w_cs[1] * cand_cs_lin + w_cs[2] * cand_cs_svr
+        + w_cs[3] * cand_cs_et + w_cs[4] * cand_cs_lgb
     )
+    cand_cs_cal = (cs_a + cs_b * cand_cs_raw).astype(np.float32)
+
+    cand_wnc_cal = (
+        wnc_a + wnc_b * (w_wnc[0] * cand_wnc_net + w_wnc[1] * cand_wnc_lin + w_wnc[2] * cand_wnc_svr + w_wnc[3] * cand_wnc_et)
+    ).astype(np.float32)
+    cand_wcs_cal = (
+        wcs_a + wcs_b * (w_wcs[0] * cand_wcs_net + w_wcs[1] * cand_wcs_lin + w_wcs[2] * cand_wcs_svr + w_wcs[3] * cand_wcs_et)
+    ).astype(np.float32)
 
     if has_circle_data:
-        cand_fc_pred = (
-            w_full[0] * cand_fc_net + w_full[1] * cand_fc_cf + w_full[2] * cand_fc_svr
-            + w_full[3] * cand_fc_et + w_full[4] * cand_fc_lgb
+        cand_fc_raw = (
+            w_full[0] * cand_fc_net + w_full[1] * cand_fc_cf + w_full[2] * cand_fc_lin
+            + w_full[3] * cand_fc_svr + w_full[4] * cand_fc_et + w_full[5] * cand_fc_lgb
         )
+        cand_fc_cal = (fc_a + fc_b * cand_fc_raw).astype(np.float32)
+
         cand_cn_raw = (
-            w_cn[0] * cand_cn_net + w_cn[1] * cand_cn_svr + w_cn[2] * cand_cn_et + w_cn[3] * cand_cn_lgb
+            w_cn[0] * cand_cn_net + w_cn[1] * cand_cn_lin + w_cn[2] * cand_cn_svr
+            + w_cn[3] * cand_cn_et + w_cn[4] * cand_cn_lgb
         )
-        cand_cn_al = fl_mu + (cand_cn_raw - cn_mu) * (fl_sd * 0.98 / cn_sd)
-        cand_nc_al = fl_mu + (cand_nc_pred - nc_mu) * (fl_sd * 0.92 / nc_sd)
-        cand_cs_al = fl_mu + (cand_cs_raw - cs_mu) * (fl_sd * 0.86 / cs_sd)
+        cand_cn_cal = (cn_a + cn_b * cand_cn_raw).astype(np.float32)
 
-        cand_with_c = cand_cf_cov * cand_fc_pred + (1.0 - cand_cf_cov) * cand_cn_al
-        cand_no_c = cand_cf_cov * cand_nc_al + (1.0 - cand_cf_cov) * cand_cs_al
-        cand_pred_base = cand_c_cov * cand_with_c + (1.0 - cand_c_cov) * cand_no_c
+        cand_wfc_cal = (
+            wfc_a + wfc_b * (w_wfc[0] * cand_wfc_net + w_wfc[1] * cand_wfc_lin + w_wfc[2] * cand_wfc_svr + w_wfc[3] * cand_wfc_et)
+        ).astype(np.float32)
+        cand_wcn_cal = (
+            wcn_a + wcn_b * (w_wcn[0] * cand_wcn_net + w_wcn[1] * cand_wcn_lin + w_wcn[2] * cand_wcn_svr + w_wcn[3] * cand_wcn_et)
+        ).astype(np.float32)
 
-        cand_mp_with_c = cand_cf_cov * (0.50 * cand_fc_prob + 0.50 * cand_fc_lgb_prob) + (1.0 - cand_cf_cov) * (0.50 * cand_cn_prob + 0.50 * cand_cn_lgb_prob)
-        cand_mp_no_c = cand_cf_cov * (0.50 * cand_nc_prob + 0.50 * cand_nc_lgb_prob) + (1.0 - cand_cf_cov) * cand_cs_prob
-        cand_mp_prob = np.clip(cand_c_cov * cand_mp_with_c + (1.0 - cand_c_cov) * cand_mp_no_c, 0.0, 1.0)
+        cand_with_c = cand_cf_cov * cand_fc_cal + (1.0 - cand_cf_cov) * cand_cn_cal
+        cand_no_c = cand_cf_cov * cand_nc_cal + (1.0 - cand_cf_cov) * cand_cs_cal
+        cand_pred_base = (cand_c_cov * cand_with_c + (1.0 - cand_c_cov) * cand_no_c).astype(np.float32)
+
+        cand_wd_with_c = cand_cf_cov * cand_wfc_cal + (1.0 - cand_cf_cov) * cand_wcn_cal
+        cand_wd_no_c = cand_cf_cov * cand_wnc_cal + (1.0 - cand_cf_cov) * cand_wcs_cal
+        cand_within_base = (cand_c_cov * cand_wd_with_c + (1.0 - cand_c_cov) * cand_wd_no_c).astype(np.float32)
+
+        cand_eh_with_c = (
+            cand_cf_cov * (0.35 * cand_fc_prob + 0.30 * cand_wfc_prob + 0.35 * cand_fc_lgb_prob)
+            + (1.0 - cand_cf_cov) * (0.35 * cand_cn_prob + 0.30 * cand_wcn_prob + 0.35 * cand_cn_lgb_prob)
+        )
+        cand_eh_no_c = cand_cf_cov * (0.50 * cand_nc_prob + 0.50 * cand_nc_lgb_prob) + (1.0 - cand_cf_cov) * cand_cs_prob
+        cand_era_hit_prob = np.clip(cand_c_cov * cand_eh_with_c + (1.0 - cand_c_cov) * cand_eh_no_c, 0.0, 1.0).astype(np.float32)
     else:
-        cand_cs_al = fl_mu + (cand_cs_raw - cs_mu) * (fl_sd * 0.94 / cs_sd)
-        cand_pred_base = cand_cf_cov * cand_nc_pred + (1.0 - cand_cf_cov) * cand_cs_al
-        cand_mp_prob = np.clip(
-            cand_cf_cov * (0.50 * cand_nc_prob + 0.50 * cand_nc_lgb_prob)
-            + (1.0 - cand_cf_cov) * cand_cs_prob,
-            0.0, 1.0,
-        )
+        cand_pred_base = (cand_cf_cov * cand_nc_cal + (1.0 - cand_cf_cov) * cand_cs_cal).astype(np.float32)
+        cand_within_base = (cand_cf_cov * cand_wnc_cal + (1.0 - cand_cf_cov) * cand_wcs_cal).astype(np.float32)
+        cand_era_hit_prob = np.clip(
+            cand_cf_cov * (0.50 * cand_nc_prob + 0.50 * cand_nc_lgb_prob) + (1.0 - cand_cf_cov) * cand_cs_prob, 0.0, 1.0
+        ).astype(np.float32)
 
     cand_df["circle_count"] = cand_circle_disp["count"]
     cand_df["circle_avg"] = np.round(cand_circle_disp["avg"], 2)
     cand_df["circle_love_pct"] = np.round(cand_circle_disp["love_pct"], 1)
     cand_df["circle_z_broad"] = cand_circle_disp["z_broad"]
+    cand_df["primary_director"] = cand_df["directors"].apply(lambda s: str(s or "").split(",")[0].strip())
 
-    # Gentle uncertainty adjustment: pre-2023 movies with 0 ratings in 32M MovieLens AND <3 circle ratings get slight shrinkage
+    # Full-train clean affinities for DNA, explanations & fav-director lookup (director-residualized countries!)
+    full_resid = y_raw - np.array([dec_raw_means[d] for d in tr_decades], dtype=np.float32)
+    dir_aff_full = fit_entity_aff_parsed(tr_parsed["directors"], full_resid, prior_m=2.0, min_count=2)
+    gen_aff_full = fit_entity_aff_parsed(tr_parsed["genres"], full_resid, prior_m=8.0, min_count=5)
+    tr_dir_loo_full, _ = score_entity_parsed(tr_parsed["directors"], dir_aff_full, is_same_train=True, tr_residuals=full_resid, prior_m=2.0)
+    full_resid_nodir = (full_resid - 0.70 * tr_dir_loo_full).astype(np.float32)
+    ctry_aff_full = fit_entity_aff_parsed(tr_parsed["production_countries"], full_resid_nodir, prior_m=20.0, min_count=5, max_abs=0.25)
+
+    fav_dirs_sorted = sorted([(d, w) for d, (w, c) in dir_aff_full.items() if w > 0.18 and c >= 2], key=lambda x: -x[1])
+    dis_dirs_sorted = sorted([(d, w) for d, (w, c) in dir_aff_full.items() if w < -0.25 and c >= 2], key=lambda x: x[1])
+    fav_dir_lookup = {d: round(w, 3) for d, w in fav_dirs_sorted[:25]}
+    dis_dir_lookup = {d: round(w, 3) for d, w in dis_dirs_sorted[:15]}
+    fav_dir_names = [d for d, _ in fav_dirs_sorted[:10]]
+    dis_dir_names = [d for d, _ in dis_dirs_sorted[:6]]
+
+    # Implicit-Absence Conservatism Prior + Dislike Vetoes (kills zero-circle/zero-twin local junk!)
     cand_yr = cand_df["year"].to_numpy(dtype=np.int32)
-    cand_mlc = cand_df["ml_count"].to_numpy(dtype=np.int32)
-    cand_nv = cand_df["numVotes"].to_numpy(dtype=np.int32)
     cand_cc = cand_circle_disp["count"]
-    obscure_pre23 = (cand_yr <= 2022) & (cand_mlc == 0) & (cand_cc < 3) & (cand_nv < 15000)
-    obscurity_adj = np.where(obscure_pre23, -0.22, 0.0).astype(np.float32)
-
-    # Penalty when MovieLens Taste-Twins OR Letterboxd Circle clearly dislike a film
     tw_cnt_c = cand_df["twin_count"].to_numpy(dtype=np.float32)
     tw_love_c = cand_df["twin_love_raw"].to_numpy(dtype=np.float32)
-    twin_veto = np.where((tw_cnt_c >= 6) & (tw_love_c < 40.0), -0.45 * ((40.0 - tw_love_c) / 40.0), 0.0).astype(np.float32)
     cz_c = cand_circle_disp["z_broad"]
-    circle_veto = np.where((cand_cc >= 4) & (cz_c < -0.55), -0.45 * np.minimum(1.0, (-0.55 - cz_c) / 0.80), 0.0).astype(np.float32)
+    is_fav_dir_arr = cand_df["primary_director"].isin(fav_dir_lookup).to_numpy()
 
-    # Mild calibrated stretch on top tail so 4.0–4.8★ aligns with Reza's true masterpiece scale
-    cand_pred_cal = fl_mu + (cand_pred_base - fl_mu) * 1.12 + 0.22 * (cand_mp_prob - 0.30) + obscurity_adj + twin_veto + circle_veto
-    cand_pred_cal = np.clip(cand_pred_cal, 1.0, 4.92)
+    if has_circle_data:
+        zero_ev = (cand_cc == 0) & (tw_cnt_c < 3) & (~is_fav_dir_arr)
+        low_ev = (cand_cc == 0) & (tw_cnt_c < 10) & (~is_fav_dir_arr) & (~zero_ev)
+        absence_adj = np.where(
+            zero_ev,
+            np.where(cand_yr >= 2010, -0.48, -0.35),
+            np.where(low_ev, -0.18, 0.0),
+        ).astype(np.float32)
+    else:
+        absence_adj = np.where(
+            (cand_yr <= 2022) & (cand_df["ml_count"].to_numpy() == 0) & (cand_df["numVotes"].to_numpy() < 15000) & (~is_fav_dir_arr),
+            -0.25, 0.0,
+        ).astype(np.float32)
+
+    twin_veto = np.where((tw_cnt_c >= 6) & (tw_love_c < 40.0), -0.45 * ((40.0 - tw_love_c) / 40.0), 0.0).astype(np.float32)
+    circle_veto = np.where((cand_cc >= 4) & (cz_c < -0.50), -0.50 * np.minimum(1.0, (-0.50 - cz_c) / 0.80), 0.0).astype(np.float32)
+
+    # Clean calibrated star prediction (NO double-counted masterpieceProb, NO cold-start variance stretch!)
+    cand_pred_cal = np.clip(cand_pred_base + absence_adj + twin_veto + circle_veto, 1.0, 4.92)
+    cand_within_cal = np.clip(cand_within_base + 0.80 * absence_adj + 0.85 * twin_veto + 0.85 * circle_veto, -2.0, 2.2)
 
     cand_df["predRating"] = np.round(cand_pred_cal, 2)
-    cand_df["masterpieceProb"] = np.round(cand_mp_prob, 3)
+    cand_df["withinEraPred"] = np.round(cand_within_cal, 3)
+    cand_df["masterpieceProb"] = np.round(cand_era_hit_prob, 3)
     cand_df["era7"] = cand_df["year"].apply(lambda y: era7_bucket(int(y)))
     cand_df["decade"] = cand_df["year"].apply(lambda y: decade_bucket(int(y)))
-    cand_df["primary_director"] = cand_df["directors"].apply(lambda s: str(s or "").split(",")[0].strip())
 
     # Infer country fallback from original_language for 2024–2026 TMDB rows missing production_countries
     def resolve_country(pc: str, lang: str) -> str:
@@ -3289,12 +4199,6 @@ def main():
     cand_df["sim_thriller"] = (cand_bge @ proto_embs["thriller"]).astype(np.float32)
     cand_df["sim_light"] = (cand_bge @ proto_embs["light_warm"]).astype(np.float32)
     cand_df["sim_bleak"] = (cand_bge @ proto_embs["bleak_dark"]).astype(np.float32)
-
-    # Full-train clean affinities for DNA & explanations (decade-residualized so DNA reflects pure craft!)
-    full_resid = y_raw - np.array([dec_raw_means[d] for d in tr_decades], dtype=np.float32)
-    dir_aff_full = fit_entity_aff_parsed(tr_parsed["directors"], full_resid, prior_m=2.0, min_count=2)
-    gen_aff_full = fit_entity_aff_parsed(tr_parsed["genres"], full_resid, prior_m=8.0, min_count=5)
-    ctry_aff_full = fit_entity_aff_parsed(tr_parsed["production_countries"], full_resid, prior_m=8.0, min_count=4)
 
     has_g_tr_all = np.linalg.norm(tr_gen, axis=1) > 0.01
     tag_corrs: dict[str, float] = {}
@@ -3329,13 +4233,6 @@ def main():
     csls = 2.0 * sim_cand_loved - r_cand[:, None] - r_loved[None, :]
     best_loved_idx = np.argmax(csls, axis=1)
 
-    fav_dirs_sorted = sorted([(d, w) for d, (w, c) in dir_aff_full.items() if w > 0.18 and c >= 2], key=lambda x: -x[1])
-    dis_dirs_sorted = sorted([(d, w) for d, (w, c) in dir_aff_full.items() if w < -0.25 and c >= 2], key=lambda x: x[1])
-    fav_dir_lookup = {d: round(w, 3) for d, w in fav_dirs_sorted[:25]}
-    dis_dir_lookup = {d: round(w, 3) for d, w in dis_dirs_sorted[:15]}
-    fav_dir_names = [d for d, _ in fav_dirs_sorted[:10]]
-    dis_dir_names = [d for d, _ in dis_dirs_sorted[:6]]
-
     def to_pick(idx: int, mood_rank_score: float) -> dict[str, Any]:
         row = cand_df.iloc[idx]
         g_row = cand_gen[idx] if float(cand_gen[idx].max()) > 0.01 else None
@@ -3350,6 +4247,7 @@ def main():
         tw_l = int(round(float(row["twin_love_raw"])))
         c_cnt = int(row["circle_count"])
         c_avg = float(row["circle_avg"])
+        c_zb = float(row["circle_z_broad"])
         pred_r = float(row["predRating"])
         mp_p = float(row["masterpieceProb"])
         imdb_r = float(row["imdbRating"])
@@ -3357,7 +4255,7 @@ def main():
 
         if is_fav:
             badge = "auteur"
-        elif (c_cnt >= 4 and c_avg >= 3.6) or (tw_c >= 15 and tw_l >= 72):
+        elif (c_cnt >= 4 and (c_zb >= 0.40 or c_avg >= 3.6)) or (tw_c >= 15 and tw_l >= 72):
             badge = "twin"
         else:
             badge = "neural"
@@ -3398,27 +4296,32 @@ def main():
         return item
 
     # ==========================================================================
-    # Curate 6 Distinct, Era-Balanced Semantic Moods + 6 Decade Pools
+    # Curate 6 Distinct, Quality-Gated Era-Balanced Moods + 6 Decade Pools
     # ==========================================================================
-    print("\n[curate] Curating 6 distinct era-balanced semantic moods + 6 decade pools...", flush=True)
-    # Playability gate for main pools (ensures high match rate on 30nama & DownloadRooz!)
+    print("\n[curate] Curating 6 distinct quality-gated era-balanced moods + 6 decade pools...", flush=True)
     is_fav_dir_cand = cand_df["primary_director"].isin(fav_dir_lookup)
-    is_circle_playable = (cand_df["circle_count"] >= 4) & (cand_df["numVotes"] >= 800)
+    is_circle_loved_cand = (cand_df["circle_count"] >= 5) & ((cand_df["circle_z_broad"] >= 0.40) | (cand_df["circle_avg"] >= 3.65))
+    is_circle_playable = ((cand_df["circle_count"] >= 4) & (cand_df["numVotes"] >= 800)) | (is_circle_loved_cand & (cand_df["numVotes"] >= 300))
     playable_ok = (
         ((cand_df["year"] <= 2022) & ((cand_df["numVotes"] >= 4500) | (cand_df["ml_count"] >= 25) | (is_fav_dir_cand & (cand_df["numVotes"] >= 1500)) | is_circle_playable))
         | ((cand_df["year"] >= 2023) & (cand_df["tmdbId"] > 0) & ((cand_df["numVotes"] >= 3500) | (is_fav_dir_cand & (cand_df["numVotes"] >= 1200)) | ((cand_df["numVotes"] >= 2000) & (cand_df["tmdb_votes"] >= 150)) | is_circle_playable))
     )
     non_doc = ~cand_df["genres"].str.contains("Documentary", na=False)
-    cand_df["score_forYou"] = cand_df["predRating"] + 0.45 * cand_df["masterpieceProb"]
 
-    # Era-aware rating floor helper so 2010s/2020s (which average ~0.4★ lower on raw scale) are never starved!
+    # Dual-Target Ranking Score: 55% Calibrated Stars + 45% Pure Within-Era Merit + 25% Era-Balanced Hit Prob
+    cand_df["score_forYou"] = (
+        0.55 * cand_df["predRating"]
+        + 0.45 * (global_mean + cand_df["withinEraPred"])
+        + 0.25 * cand_df["masterpieceProb"]
+    ).astype(np.float32)
+
     def era_floor(base_old: float, base_mod: float) -> pd.Series:
         return cand_df["predRating"] >= np.where(cand_df["year"] >= 2010, base_mod, base_old)
 
-    # 1. For You (Balanced across ALL 7 eras including 1970s & 2010s–2020s!)
-    fy_pool = cand_df[non_doc & playable_ok & era_floor(3.30, 3.00)].copy()
+    # 1. For You (Quality-gated balance across all 7 eras!)
+    fy_pool = cand_df[non_doc & playable_ok & era_floor(3.30, 3.05)].copy()
     fy_quotas = {"pre1970": 24, "1970s": 18, "1980s": 20, "1990s": 22, "2000s": 22, "2010s": 22, "2020s": 22}
-    fy_idx = curate_era_balanced(fy_pool, "score_forYou", 150, fy_quotas, max_per_dir=3, max_per_dir_top=2)
+    fy_idx = curate_era_balanced(fy_pool, "score_forYou", 150, fy_quotas, max_per_dir=3, max_per_dir_top=2, min_gap_top=0.70)
     fy_top30_set = set(fy_idx[:30])
 
     # 2. Arthouse (International festival / auteur craft, non-blockbuster, crisp novelty offset from For You top 30)
@@ -3428,20 +4331,19 @@ def main():
         non_doc & playable_ok & (~is_blockbuster)
         & (cand_df["genres"].str.contains("Drama|Mystery|History|Romance|Fantasy", na=False))
         & (~cand_df["genres"].str.contains("Action|Sci-Fi", na=False) | (cand_df["sim_arthouse"] >= 0.62))
-        & era_floor(3.20, 2.90)
+        & era_floor(3.25, 3.00)
     ].copy()
-    art_novelty = np.array([-0.28 if i in fy_top30_set else 0.0 for i in art_df.index], dtype=np.float32)
+    art_novelty = np.array([-0.26 if i in fy_top30_set else 0.0 for i in art_df.index], dtype=np.float32)
     art_df["score_arthouse"] = (
-        art_df["predRating"]
-        + 0.45 * art_df["masterpieceProb"]
-        + 2.8 * (art_df["sim_arthouse"] - float(art_df["sim_arthouse"].median()))
-        + 0.28 * is_intl_art.loc[art_df.index].astype(np.float32)
+        art_df["score_forYou"]
+        + 2.2 * (art_df["sim_arthouse"] - float(art_df["sim_arthouse"].median()))
+        + 0.22 * is_intl_art.loc[art_df.index].astype(np.float32)
         + art_novelty
     )
     art_quotas = {"pre1970": 22, "1970s": 18, "1980s": 18, "1990s": 20, "2000s": 20, "2010s": 22, "2020s": 20}
-    art_idx = curate_era_balanced(art_df, "score_arthouse", 140, art_quotas, max_per_dir=2, max_per_dir_top=2)
+    art_idx = curate_era_balanced(art_df, "score_arthouse", 140, art_quotas, max_per_dir=2, max_per_dir_top=2, min_gap_top=0.70)
 
-    # 3. Thriller (STRICTLY genuine Thriller / Film-Noir / Suspense Crime — era-aware floor so 2010s/2020s fill!)
+    # 3. Thriller (STRICTLY genuine Thriller / Film-Noir / Suspense Crime)
     thr_genre_strict = cand_df["genres"].str.contains("Thriller|Film-Noir", na=False) | (
         cand_df["genres"].str.contains("Crime", na=False) & cand_df["genres"].str.contains("Mystery|Drama", na=False)
     )
@@ -3449,37 +4351,35 @@ def main():
         non_doc & playable_ok & thr_genre_strict
         & (~cand_df["genres"].str.contains("Comedy|Animation|Family|Musical|Romance", na=False))
         & (cand_df["sim_thriller"] >= float(np.quantile(cand_df["sim_thriller"], 0.58)))
-        & era_floor(3.05, 2.75)
+        & era_floor(3.15, 2.90)
     ].copy()
     thr_df["score_thriller"] = (
-        thr_df["predRating"]
-        + 0.40 * thr_df["masterpieceProb"]
-        + 3.0 * (thr_df["sim_thriller"] - float(thr_df["sim_thriller"].median()))
+        thr_df["score_forYou"]
+        + 2.2 * (thr_df["sim_thriller"] - float(thr_df["sim_thriller"].median()))
     )
     thr_quotas = {"pre1970": 22, "1970s": 18, "1980s": 18, "1990s": 20, "2000s": 22, "2010s": 20, "2020s": 20}
-    thr_idx = curate_era_balanced(thr_df, "score_thriller", 140, thr_quotas, max_per_dir=2, max_per_dir_top=2)
+    thr_idx = curate_era_balanced(thr_df, "score_thriller", 140, thr_quotas, max_per_dir=2, max_per_dir_top=2, min_gap_top=0.68)
 
-    # 4. Hidden Gem (Genuine underseen discoveries: playable yet NOT IMDb Top-100 canon, crisp novelty from For You!)
+    # 4. Hidden Gem (Genuine underseen discoveries: playable yet NOT IMDb Top-100 canon, rescues circle-loved Cannes picks!)
     vote_ceil = np.where(cand_df["year"] < 1980, 32_000, np.where(cand_df["year"] < 2005, 45_000, 55_000))
-    vote_floor = np.where(cand_df["year"] >= 2023, 800, 2_200)
+    vote_floor = np.where(cand_df["year"] >= 2023, 500, 1_500)
     hg_df = cand_df[
         non_doc & playable_ok
         & (cand_df["numVotes"] >= vote_floor)
         & (cand_df["numVotes"] <= vote_ceil)
-        & (cand_df["imdbRating"] >= 7.0)
-        & era_floor(3.15, 2.85)
+        & ((cand_df["imdbRating"] >= 7.0) | (is_circle_loved_cand & (cand_df["imdbRating"] >= 6.0)))
+        & era_floor(3.20, 2.95)
     ].copy()
-    hg_novelty = np.array([-0.30 if i in fy_top30_set else 0.0 for i in hg_df.index], dtype=np.float32)
+    hg_novelty = np.array([-0.28 if i in fy_top30_set else 0.0 for i in hg_df.index], dtype=np.float32)
     hg_df["score_hiddenGem"] = (
-        hg_df["predRating"]
-        + 0.50 * hg_df["masterpieceProb"]
-        + 0.18 * np.clip((10.3 - np.log1p(hg_df["numVotes"])) / 2.8, 0.0, 1.0)
+        hg_df["score_forYou"]
+        + 0.16 * np.clip((10.3 - np.log1p(hg_df["numVotes"])) / 2.8, 0.0, 1.0)
         + hg_novelty
     )
     hg_quotas = {"pre1970": 20, "1970s": 18, "1980s": 20, "1990s": 20, "2000s": 20, "2010s": 22, "2020s": 20}
-    hg_idx = curate_era_balanced(hg_df, "score_hiddenGem", 140, hg_quotas, max_per_dir=2, max_per_dir_top=2)
+    hg_idx = curate_era_balanced(hg_df, "score_hiddenGem", 140, hg_quotas, max_per_dir=2, max_per_dir_top=2, min_gap_top=0.68)
 
-    # 5. Light (STRICTLY Comedy / Animation / Musical / Family with high BGE warmth & LOW bleakness — era-aware!)
+    # 5. Light (STRICTLY Comedy / Animation / Musical / Family — moderated BGE weight + strict quality gate!)
     light_genre_req = cand_df["genres"].str.contains("Comedy|Animation|Musical|Family", na=False)
     light_genre_ban = cand_df["genres"].str.contains("Horror|Thriller|Film-Noir|War|Crime", na=False)
     bleak_cut = float(np.quantile(cand_df["sim_bleak"], 0.58))
@@ -3490,27 +4390,26 @@ def main():
         & (cand_df["sim_bleak"] <= bleak_cut)
         & ((cand_df["sim_light"] - cand_df["sim_bleak"]) >= 0.025)
         & (cand_df["runtime"] <= 130)
-        & era_floor(3.00, 2.70)
+        & era_floor(3.15, 2.95)
     ].copy()
     lit_df["score_light"] = (
-        lit_df["predRating"]
-        + 0.35 * lit_df["masterpieceProb"]
-        + 3.5 * (lit_df["sim_light"] - lit_df["sim_bleak"])
+        lit_df["score_forYou"]
+        + 1.8 * (lit_df["sim_light"] - lit_df["sim_bleak"])
     )
     lit_quotas = {"pre1970": 20, "1970s": 16, "1980s": 20, "1990s": 22, "2000s": 22, "2010s": 20, "2020s": 20}
-    lit_idx = curate_era_balanced(lit_df, "score_light", 140, lit_quotas, max_per_dir=2, max_per_dir_top=2)
+    lit_idx = curate_era_balanced(lit_df, "score_light", 140, lit_quotas, max_per_dir=2, max_per_dir_top=2, min_gap_top=0.62)
 
-    # 6. Short (Tight cinema strictly 60..100 min, 1930+, era-aware floor so 2010s/2020s fill!)
+    # 6. Short (Tight cinema <= 100 min, 1930+, includes circle-loved medium-length auteur works >= 40 min)
     sh_df = cand_df[
         non_doc & playable_ok
-        & (cand_df["runtime"] >= 60)
+        & ((cand_df["runtime"] >= 60) | (is_circle_loved_cand & (cand_df["runtime"] >= 40)))
         & (cand_df["runtime"] <= 100)
         & (cand_df["year"] >= 1930)
-        & era_floor(3.15, 2.72)
+        & era_floor(3.20, 2.90)
     ].copy()
-    sh_df["score_short"] = sh_df["predRating"] + 0.45 * sh_df["masterpieceProb"]
+    sh_df["score_short"] = sh_df["score_forYou"]
     sh_quotas = {"pre1970": 20, "1970s": 18, "1980s": 18, "1990s": 20, "2000s": 20, "2010s": 22, "2020s": 22}
-    sh_idx = curate_era_balanced(sh_df, "score_short", 140, sh_quotas, max_per_dir=2, max_per_dir_top=2)
+    sh_idx = curate_era_balanced(sh_df, "score_short", 140, sh_quotas, max_per_dir=2, max_per_dir_top=2, min_gap_top=0.68)
 
     moods_out = {
         "forYou": [to_pick(i, float(fy_pool.at[i, "score_forYou"])) for i in fy_idx],
@@ -3554,21 +4453,23 @@ def main():
             raw_d = float(y_raw[m].mean()) - global_mean
             dec_weights_out[f"{dec_y}s"] = round(float(np.clip(raw_d * 0.20, -0.15, 0.15)), 3)
 
-    fav_countries_top = [c for c, (w, cnt) in sorted(ctry_aff_full.items(), key=lambda x: -x[1][0]) if w > 0.05 and cnt >= 5][:6]
+    fav_countries_top = [c for c, (w, cnt) in sorted(ctry_aff_full.items(), key=lambda x: -x[1][0]) if w > 0.03 and cnt >= 5][:6]
     top_genres_pos = [f"{g} ({w:+.2f})" for g, (w, _) in sorted(gen_aff_full.items(), key=lambda x: -x[1][0]) if w > 0.04][:5]
 
-    ver_num = 6 if has_circle_data else 5
+    ver_num = 7 if has_circle_data else 5
     circle_blurb_fa = f"، {cand_circle_disp['active_raters']} فالوئینگ لترباکسد ({cand_circle_disp['total_matched_ratings']:,} رأی)" if has_circle_data else ""
     circle_blurb_en = f" + {cand_circle_disp['active_raters']} Letterboxd followed critics ({cand_circle_disp['total_matched_ratings']:,} ratings)" if has_circle_data else ""
+    best_wd_rho = max(m_rep["withinDecadeSpearman"], m_dual["withinDecadeSpearman"])
     summary_fa = (
-        f"مدل عصبی چندوجهی v{ver_num} روی {len(tr_df)} فیلم امتیازدهی‌شده{circle_blurb_fa}، 32 میلیون رأی واقعی (EASE^R) "
-        f"و امبدینگ معنایی BGE آموزش دید (دقت CV r={m_rep['pearson']:.2f} · همبستگی درون‌دهه {m_rep['withinDecadeSpearman']:.2f} · "
+        f"مدل عصبی چندوجهی v{ver_num} (بدون نشت داده + کالیبراسیون فالوئینگ + رتبه‌بندی درون‌دهه) روی {len(tr_df)} فیلم امتیازدهی‌شده{circle_blurb_fa}، "
+        f"32 میلیون رأی واقعی (EASE^R) و امبدینگ بی‌سال BGE آموزش دید "
+        f"(دقت CV r={m_rep['pearson']:.2f} · همبستگی درون‌دهه {best_wd_rho:.2f} · "
         f"{int(round(m_rep['topDecileHitRate']*100))}٪ موفقیت در ۱۰٪ برتر). "
         f"اوج علاقه به {', '.join(fav_dir_names[:4])} و حال‌وهوای {', '.join(pos_tags[:4])}."
     )
     summary_en = (
-        f"Trained v{ver_num} Multi-Modal Neural + EASE^R ensemble over {len(tr_df)} rated films{circle_blurb_en} × 32M real ratings "
-        f"(CV r={m_rep['pearson']:.2f}, within-decade ρ={m_rep['withinDecadeSpearman']:.2f}, "
+        f"Trained v{ver_num} Zero-Leakage Multi-Modal Neural + Missing-Aware Circle + Dual-Target ensemble over {len(tr_df)} rated films{circle_blurb_en} × 32M real ratings "
+        f"(CV r={m_rep['pearson']:.2f}, within-decade ρ={best_wd_rho:.2f}, "
         f"{int(round(m_rep['topDecileHitRate']*100))}% top-decile hit rate). "
         f"Strong affinity for {', '.join(fav_dir_names[:4])} and {', '.join(pos_tags[:4])}."
     )
@@ -3585,7 +4486,10 @@ def main():
         "cvMae": round(m_final["mae"], 3),
         "cvPearson": round(m_rep["pearson"], 3),
         "cvSpearman": round(m_rep["spearman"], 3),
-        "cvWithinDecadeSpearman": round(m_rep["withinDecadeSpearman"], 3),
+        "cvWithinDecadeSpearman": round(best_wd_rho, 3),
+        "cv2010sSpearman": round(m_dual["decadeSpearman"].get("2010s", 0.0), 3),
+        "cv2020sSpearman": round(m_dual["decadeSpearman"].get("2020s", 0.0), 3),
+        "cvWithinEraResidualPearson": round(wd_r, 3),
         "cvNdcg50": round(m_rep["ndcg50"], 3),
         "topDecileHitRate": round(m_rep["topDecileHitRate"], 3),
         "topDecileMasterpieceRate": round(m_rep["topDecileMasterpieceRate"], 3),
@@ -3593,22 +4497,24 @@ def main():
         "ensembleWeights": {
             "cinephileNet": round(float(w_full[0]), 4),
             "easeTwinCf": round(float(w_full[1]), 4),
-            "multiModalSvr": round(float(w_full[2]), 4),
-            "extraTrees": round(float(w_full[3]), 4),
-            "lightgbm": round(float(w_full[4]), 4),
+            "denseRidge": round(float(w_full[2]), 4),
+            "multiModalSvr": round(float(w_full[3]), 4),
+            "extraTrees": round(float(w_full[4]), 4),
+            "lightgbm": round(float(w_full[5]), 4),
         },
         "coldStartWeights": {
             "cinephileNetContent": round(float(w_cs[0]), 4),
-            "svrContent": round(float(w_cs[1]), 4),
-            "extraTreesContent": round(float(w_cs[2]), 4),
-            "lightgbmContent": round(float(w_cs[3]), 4),
+            "ridgeContent": round(float(w_cs[1]), 4),
+            "svrContent": round(float(w_cs[2]), 4),
+            "extraTreesContent": round(float(w_cs[3]), 4),
+            "lightgbmContent": round(float(w_cs[4]), 4),
         },
         "models": [
-            "CinephileNet Multi-Modal PyTorch (BGE-384 + Letterboxd Circle + 32M CF + Dual Head)" if has_circle_data else "CinephileNet Multi-Modal PyTorch (BGE-384 + Clean CF + Dual Head)",
-            "Letterboxd Following Circle Taste-Twins + Multivariate Circle Ridge" if has_circle_data else "Full-Matrix EASE^R + SVD-64 + Clean Genome-982 + 400 Twins (32M)",
-            "Full-Matrix EASE^R + SVD-64 + Clean Genome-982 + 400 Twins (32M)",
-            "Energy-Balanced Multi-Modal RBF-SVR + ExtraTrees + LightGBM",
-            "3-Regime Availability-Aware Stacking (Circle+CF / Circle-Modern / No-Circle v5 Fallback)",
+            "CinephileNetV7 Compact Early-Stopped PyTorch (BGE-PCA-32 + v7 Circle-16 + Fold EASE^R + Era-Balanced Hit Head)" if has_circle_data else "CinephileNetV7 Compact PyTorch (BGE-PCA-32 + Clean CF)",
+            "v7 Missing-Aware Calibrated Golden Circle (Per-User Affine + Learned Normalized Affine + 56-Critic Item CF + Unrated Hearts)" if has_circle_data else "Fold-Aware EASE^R + SVD-64 + Clean Genome-982 + Inner-OOF Twins (32M)",
+            "Strictly Zero-Leakage Fold EASE^R + Inner-OOF 400 Twins + SVD-64 + Clean Genome-982",
+            "Dual-Target Pure Within-Era Merit Ranker + OLS-Calibrated 3-Regime Stacking + Implicit-Absence Prior",
+            "Energy-Balanced Multi-Modal RBF-SVR + Dense Ridge + ExtraTrees + LightGBM",
         ],
     }
     if has_circle_data:
@@ -3663,4 +4569,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 

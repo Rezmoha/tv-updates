@@ -1,16 +1,16 @@
 {
   "app": "downloadrooz-tv",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "build": "20270101-103825",
   "minShell": 1,
-  "notes": "v0.2.10: Support v6 Letterboxd circle model & v2 live rating reasons, bust v5 cache",
+  "notes": "v7 neural + missing-aware golden circle recommender & v3 live predictor",
   "js": {
-    "path": "bundles/0.2.10-beafc080/app.js",
-    "sha256": "beafc0807446ac259d64f450b8f28b0da5dd626ca4ab83565d93bc516304a706",
-    "bytes": 482403
+    "path": "bundles/0.2.11-bdbb1241/app.js",
+    "sha256": "bdbb1241be2fe32d8bbafa02ceae3993d3ea894df6a795c330e27a98a6e1dcd3",
+    "bytes": 482406
   },
   "css": {
-    "path": "bundles/0.2.10-beafc080/app.css",
+    "path": "bundles/0.2.11-bdbb1241/app.css",
     "sha256": "4aefa3f1833aba6e75c105b6cd8e65b93b31538c2730743d5fd203e31381ce5e",
     "bytes": 45563
   }
