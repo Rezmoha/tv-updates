@@ -422,8 +422,9 @@ def score_distilled_entities(
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Train Tier 1 Lookup + Tier 2 Portable JS Live Movie Scorer")
+    ap = argparse.ArgumentParser(description="Train Tier 1 Lookup + Tier 2 Portable JS Live Movie Scorer (v6 + Circle)")
     ap.add_argument("--profile", default="letterboxd/reza_mohammadi.json")
+    ap.add_argument("--following", default="")
     ap.add_argument("--rss", default="")
     ap.add_argument("--data-dir", default="/tmp/ml_work/data")
     ap.add_argument("--cache-dir", default="/tmp/ml_work/cache")
@@ -432,9 +433,12 @@ def main():
 
     t0 = time.time()
     profile = tm.load_user_profile(args.profile, args.rss or None)
-    df, aka_map = tm.build_or_load_universe(args.data_dir, args.cache_dir, profile)
+    following_data = tm.load_following_data(args.following or None)
+    df, aka_map = tm.build_or_load_universe(args.data_dir, args.cache_dir, profile, following_data)
     matched_ratings, *_ = tm.match_profile_to_universe(df, aka_map, profile)
     cf = tm.compute_or_load_cf(args.data_dir, args.cache_dir, df, matched_ratings)
+    circle = tm.match_following_to_universe(df, aka_map, following_data)
+    has_circle = circle is not None
 
     mids_col = df["ml32Id"].tolist()
     for col, sk, vk, dft in [
@@ -450,12 +454,24 @@ def main():
         mp = dict(zip(cf[sk].tolist(), cf[vk].tolist()))
         df[col] = np.array([mp.get(m, dft) for m in mids_col], dtype=np.float32 if isinstance(dft, float) else np.int32)
 
+    if circle is not None:
+        tc_to_cid = circle["tc_to_cid"]
+        rcnt = circle["raw_count"]
+        df["circle_count"] = np.array(
+            [int(rcnt[tc_to_cid[tc]]) if tc in tc_to_cid else 0 for tc in df["tconst"].tolist()],
+            dtype=np.int32,
+        )
+    else:
+        df["circle_count"] = np.zeros(len(df), dtype=np.int32)
+
     tr_mask = df["tconst"].isin(matched_ratings)
     tr_df = df[tr_mask].copy().reset_index(drop=True)
 
-    # Full Tier 1 Scoring Universe: ALL movies with >= 2,500 IMDb votes OR >= 10 ML32M ratings (incl. IMDb < 6.5!)
-    # Plus all user-rated movies for sanity checks.
-    score_mask = (df["titleType"] == "movie") & ((df["numVotes"] >= 2500) | (df["ml_count"] >= 10))
+    # Full Tier 1 Scoring Universe: ALL movies with >= 2,500 IMDb votes OR >= 10 ML32M ratings
+    # OR rated by >= 2 accounts in the user's Letterboxd following circle (captures 2024–2026 festival & Iranian films!)
+    score_mask = (df["titleType"] == "movie") & (
+        (df["numVotes"] >= 2500) | (df["ml_count"] >= 10) | (df["circle_count"] >= 2)
+    )
     all_df = df[score_mask & (~tr_mask)].copy().reset_index(drop=True)
 
     bge_map, proto_embs = load_merged_bge_map(args.cache_dir)
@@ -507,21 +523,27 @@ def main():
     tr_decades = np.array([tm.decade_bucket(int(y)) for y in tr_years])
     tr_ml_ids = tr_df["ml32Id"].to_numpy(dtype=np.int32)
     all_ml_ids = all_df["ml32Id"].to_numpy(dtype=np.int32)
+    tr_tconsts = tr_df["tconst"].tolist()
+    all_tconsts = all_df["tconst"].tolist()
     global_mean = float(y_raw.mean())
 
-    # Unlabeled distillation subsets (high-confidence CF subset + full BGE subset)
-    cf_dist_idx = np.where(all_df["ml_count"].to_numpy(dtype=np.int32) >= 15)[0]
+    # Unlabeled distillation subsets: high-confidence MovieLens CF OR >= 3 Letterboxd Circle raters (incl. 2024–2026!)
+    cf_dist_idx = np.where(
+        (all_df["ml_count"].to_numpy(dtype=np.int32) >= 15)
+        | (all_df["circle_count"].to_numpy(dtype=np.int32) >= 3)
+    )[0]
     bge_dist_idx = np.where(all_has_bge)[0]
 
     print(
         f"[init] train={len(tr_df)} | tier1_movies={len(all_df):,} "
-        f"(has_BGE={all_has_bge.sum():,}, has_ML={(all_df['ml_count']>0).sum():,}, imdb<6.5={(all_df['imdbRating']<6.5).sum():,}) "
-        f"| distill_cf={len(cf_dist_idx):,} distill_bge={len(bge_dist_idx):,} in {time.time()-t0:.1f}s",
+        f"(has_BGE={all_has_bge.sum():,}, has_ML={(all_df['ml_count']>0).sum():,}, "
+        f"has_Circle={(all_df['circle_count']>=2).sum():,}, imdb<6.5={(all_df['imdbRating']<6.5).sum():,}) "
+        f"| distill_human={len(cf_dist_idx):,} distill_bge={len(bge_dist_idx):,} in {time.time()-t0:.1f}s",
         flush=True,
     )
 
     # ==========================================================================
-    # Strict 5-Fold Zero-Leakage CV for Tier 1 Teacher & Tier 2 Portable JS Scorer
+    # Strict 5-Fold Zero-Leakage CV for Tier 1 (3-Regime) & Tier 2 Portable JS
     # ==========================================================================
     strata = [
         f"{'hi' if r >= 4.0 else ('mid' if r >= 3.0 else 'lo')}_{'mod' if y >= 2010 else 'old'}"
@@ -531,23 +553,27 @@ def main():
     N_tr, N_all = len(tr_df), len(all_df)
 
     # OOF predictions for rigorous validation
-    oof_t1_bge = np.zeros(N_tr, dtype=np.float32)       # Full Teacher WITH BGE + 32M CF
-    oof_t1_cf_only = np.zeros(N_tr, dtype=np.float32)   # Full Teacher WITHOUT BGE (for <6.5 IMDb ML movies)
+    oof_v5_bge = np.zeros(N_tr, dtype=np.float32)       # No-Circle v5 baseline (BGE + 32M CF)
+    oof_v5_cf_only = np.zeros(N_tr, dtype=np.float32)   # No-Circle v5 (32M CF, non-BGE)
+    oof_t1_bge = np.zeros(N_tr, dtype=np.float32)       # Full v6 Availability-Aware (Circle + BGE + 32M CF)
+    oof_t1_nobge = np.zeros(N_tr, dtype=np.float32)     # Full v6 Availability-Aware (Non-BGE)
     oof_t1_mp = np.zeros(N_tr, dtype=np.float32)        # Masterpiece prob
+    oof_c_cov = np.zeros(N_tr, dtype=np.float32)        # Fold circle coverage confidence
     oof_t2_ridge = np.zeros(N_tr, dtype=np.float32)     # Distilled Portable JS Ridge
     oof_t2_mlp = np.zeros(N_tr, dtype=np.float32)       # Distilled Portable JS MLP
     oof_t2_blend = np.zeros(N_tr, dtype=np.float32)     # Distilled Portable JS Blend
     oof_t2_degraded = np.zeros(N_tr, dtype=np.float32)  # Degraded (No TMDB!)
 
-    # Fold-averaged Tier 1 predictions on ALL 35,102 movies!
-    all_pred_bge = np.zeros(N_all, dtype=np.float32)
-    all_pred_cf = np.zeros(N_all, dtype=np.float32)
-    all_pred_cs_bge = np.zeros(N_all, dtype=np.float32)
-    all_pred_mp = np.zeros(N_all, dtype=np.float32)
-
-    all_tz_full = all_df["twin_z"].to_numpy(dtype=np.float32)
-    all_tl_full = all_df["twin_love_shrunk"].to_numpy(dtype=np.float32)
-    all_tc_full = all_df["twin_count"].to_numpy(dtype=np.float32)
+    # Fold-averaged Tier 1 predictions across ALL ~38,000+ movies!
+    all_pred_nc_bge = np.zeros(N_all, dtype=np.float32)
+    all_pred_nc_csb = np.zeros(N_all, dtype=np.float32)
+    all_pred_nc_cf = np.zeros(N_all, dtype=np.float32)
+    all_pred_fc_bge = np.zeros(N_all, dtype=np.float32)
+    all_pred_cn_bge = np.zeros(N_all, dtype=np.float32)
+    all_pred_fc_nobge = np.zeros(N_all, dtype=np.float32)
+    all_pred_cn_nobge = np.zeros(N_all, dtype=np.float32)
+    all_pred_mp_nc = np.zeros(N_all, dtype=np.float32)
+    all_pred_mp_fc = np.zeros(N_all, dtype=np.float32)
 
     # Fit shared TF-IDF vocabulary once over universe (unsupervised DF counts only — zero label leakage!)
     vec = TfidfVectorizer(
@@ -565,7 +591,7 @@ def main():
     Xtx_tr_all = vec.transform(tr_texts)
     Xtx_all = vec.transform(all_texts)
 
-    print("\n[cv] Running 5-fold zero-leakage CV for Tier 1 + Tier 2 Distillation...", flush=True)
+    print("\n[cv] Running 5-fold zero-leakage CV for Tier 1 (3-Regime Circle+Neural) + Tier 2 Distillation...", flush=True)
     t_cv = time.time()
 
     for fold, (tr_i, va_i) in enumerate(skf.split(tr_df, strata)):
@@ -580,7 +606,7 @@ def main():
         }
         f_resid = fy - np.array([f_dmean[d] for d in f_decs], dtype=np.float32)
 
-        # Leak-free fold twins
+        # Leak-free fold MovieLens twins
         tz_tr, tl_tr, tc_tr = tm.compute_fold_twin_features(cf, tr_ml_ids[tr_i], fy, tr_ml_ids[tr_i])
         tz_va, tl_va, tc_va = tm.compute_fold_twin_features(cf, tr_ml_ids[tr_i], fy, tr_ml_ids[va_i])
         tz_al, tl_al, tc_al = tm.compute_fold_twin_features(cf, tr_ml_ids[tr_i], fy, all_ml_ids)
@@ -588,7 +614,6 @@ def main():
         tr_p = {k: [v[i] for i in tr_i] for k, v in tr_parsed.items()}
         va_p = {k: [v[i] for i in va_i] for k, v in tr_parsed.items()}
 
-        # Inner-OOF high-dim modality experts (BGE-384, Genome-982, SVD-64, Text-1600)
         inner_skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=100 + fold)
         ibins = (fy >= 3.5).astype(int)
 
@@ -624,7 +649,6 @@ def main():
         s_tr, s_va, s_al, _ = fit_oof3(tr_svd[tr_i], tr_svd[va_i], all_svd, np.logspace(0.0, 3.0, 12), has_s_tr, has_s_va, has_s_al)
         tx_tr_sup, tx_va_sup, tx_al_sup, _ = fit_oof3(Xtx_tr_all[tr_i], Xtx_tr_all[va_i], Xtx_all, np.logspace(-0.5, 2.5, 12))
 
-        # Pure fold entity affinities (for Teacher)
         dir_a = tm.fit_entity_aff_parsed(tr_p["directors"], f_resid, 2.2, max_abs=1.2)
         wri_a = tm.fit_entity_aff_parsed(tr_p["writers"], f_resid, 2.8, max_abs=1.0)
         dop_a = tm.fit_entity_aff_parsed(tr_p["cinematographers"], f_resid, 2.5, max_abs=0.8)
@@ -648,7 +672,6 @@ def main():
         E_va = score_fold_ent(va_p, False)
         E_al = score_fold_ent(all_parsed, False)
 
-        # BGE cosine features for Teacher-BGE
         hi_m, lo_m = fy >= 4.0, fy <= 2.0
         c_hi = tr_bge[tr_i][hi_m].mean(axis=0); c_hi /= max(float(np.linalg.norm(c_hi)), 1e-6)
         c_lo = tr_bge[tr_i][lo_m].mean(axis=0); c_lo /= max(float(np.linalg.norm(c_lo)), 1e-6)
@@ -676,83 +699,221 @@ def main():
         CF_va = cf_feats(tr_df.iloc[va_i], tz_va, tl_va, tc_va, s_va, g_va)
         CF_al = cf_feats(all_df, tz_al, tl_al, tc_al, s_al, g_al)
 
-        # --- TIER 1A: Full BGE + 32M CF Teacher (ExtraTrees + RBF-SVR + LightGBM) ---
-        X_t1_tr = np.hstack([CF_tr, E_tr, tr_static[tr_i], BF_tr, tx_tr_sup[:, None]])
-        X_t1_va = np.hstack([CF_va, E_va, tr_static[va_i], BF_va, tx_va_sup[:, None]])
-        X_t1_al = np.hstack([CF_al, E_al, all_static, BF_al, tx_al_sup[:, None]])
+        va_ml_cov = np.clip(tr_df.iloc[va_i]["ml_count"].to_numpy(dtype=np.float32) / 40.0, 0.0, 1.0)
+        al_ml_cov = np.clip(all_df["ml_count"].to_numpy(dtype=np.float32) / 40.0, 0.0, 1.0)
 
-        et_bge = ExtraTreesRegressor(n_estimators=350, max_depth=9, min_samples_leaf=7, max_features=0.45, random_state=42 + fold, n_jobs=1).fit(X_t1_tr, fy)
-        sc_t1 = StandardScaler().fit(X_t1_tr)
-        svr_bge = SVR(kernel="rbf", C=1.5, epsilon=0.12, gamma="scale").fit(sc_t1.transform(X_t1_tr), fy)
-        lgb_bge = lgb.LGBMRegressor(
+        # --- NO-CIRCLE v5 TEACHERS (used when circle_count == 0!) ---
+        X_nc_tr = np.hstack([CF_tr, E_tr, tr_static[tr_i], BF_tr, tx_tr_sup[:, None]])
+        X_nc_va = np.hstack([CF_va, E_va, tr_static[va_i], BF_va, tx_va_sup[:, None]])
+        X_nc_al = np.hstack([CF_al, E_al, all_static, BF_al, tx_al_sup[:, None]])
+
+        et_nc = ExtraTreesRegressor(n_estimators=350, max_depth=9, min_samples_leaf=7, max_features=0.45, random_state=42 + fold, n_jobs=-1).fit(X_nc_tr, fy)
+        sc_nc = StandardScaler().fit(X_nc_tr)
+        svr_nc = SVR(kernel="rbf", C=1.5, epsilon=0.12, gamma="scale").fit(sc_nc.transform(X_nc_tr), fy)
+        lgb_nc = lgb.LGBMRegressor(
             n_estimators=200, learning_rate=0.025, num_leaves=8, max_depth=3,
             min_child_samples=22, subsample=0.8, subsample_freq=1, colsample_bytree=0.5,
-            reg_alpha=1.5, reg_lambda=15.0, random_state=42 + fold, n_jobs=1, verbose=-1
-        ).fit(X_t1_tr, fy)
+            reg_alpha=1.5, reg_lambda=15.0, random_state=42 + fold, n_jobs=-1, verbose=-1
+        ).fit(X_nc_tr, fy)
 
-        # Cold-Start BGE Teacher (for zero-ML films with BGE)
         X_csb_tr = np.hstack([E_tr, tr_static[tr_i], BF_tr, tx_tr_sup[:, None]])
         X_csb_va = np.hstack([E_va, tr_static[va_i], BF_va, tx_va_sup[:, None]])
         X_csb_al = np.hstack([E_al, all_static, BF_al, tx_al_sup[:, None]])
-        et_csb = ExtraTreesRegressor(n_estimators=300, max_depth=9, min_samples_leaf=7, max_features=0.45, random_state=142 + fold, n_jobs=1).fit(X_csb_tr, fy)
+        et_csb = ExtraTreesRegressor(n_estimators=300, max_depth=9, min_samples_leaf=7, max_features=0.45, random_state=142 + fold, n_jobs=-1).fit(X_csb_tr, fy)
         sc_csb = StandardScaler().fit(X_csb_tr)
         svr_csb = SVR(kernel="rbf", C=1.5, epsilon=0.12, gamma="scale").fit(sc_csb.transform(X_csb_tr), fy)
 
-        va_full_bge = 0.60 * et_bge.predict(X_t1_va) + 0.28 * svr_bge.predict(sc_t1.transform(X_t1_va)) + 0.12 * lgb_bge.predict(X_t1_va)
-        va_cs_bge = 0.60 * et_csb.predict(X_csb_va) + 0.40 * svr_csb.predict(sc_csb.transform(X_csb_va))
-        va_cov = np.clip(tr_df.iloc[va_i]["ml_count"].to_numpy(dtype=np.float32) / 40.0, 0.0, 1.0)
-        oof_t1_bge[va_i] = (va_cov * va_full_bge + (1.0 - va_cov) * va_cs_bge).astype(np.float32)
+        va_nc_bge = (0.60 * et_nc.predict(X_nc_va) + 0.28 * svr_nc.predict(sc_nc.transform(X_nc_va)) + 0.12 * lgb_nc.predict(X_nc_va)).astype(np.float32)
+        va_cs_bge = (0.60 * et_csb.predict(X_csb_va) + 0.40 * svr_csb.predict(sc_csb.transform(X_csb_va))).astype(np.float32)
+        va_v5_blend = (va_ml_cov * va_nc_bge + (1.0 - va_ml_cov) * va_cs_bge).astype(np.float32)
+        oof_v5_bge[va_i] = va_v5_blend
 
-        # Masterpiece probability classifier
-        mp_clf = lgb.LGBMClassifier(
+        mp_nc_clf = lgb.LGBMClassifier(
             n_estimators=180, learning_rate=0.025, num_leaves=8, max_depth=3,
             min_child_samples=24, subsample=0.8, subsample_freq=1, colsample_bytree=0.5,
-            reg_alpha=1.5, reg_lambda=15.0, class_weight="balanced", random_state=242 + fold, n_jobs=1, verbose=-1
-        ).fit(X_t1_tr, fh.astype(int))
-        oof_t1_mp[va_i] = mp_clf.predict_proba(X_t1_va)[:, 1].astype(np.float32)
+            reg_alpha=1.5, reg_lambda=15.0, class_weight="balanced", random_state=242 + fold, n_jobs=-1, verbose=-1
+        ).fit(X_nc_tr, fh.astype(int))
+        va_mp_nc = mp_nc_clf.predict_proba(X_nc_va)[:, 1].astype(np.float32)
 
-        # --- TIER 1B: Full 32M CF + Text + Meta Teacher WITHOUT BGE (for all 20k IMDb<6.5 / non-BGE movies!) ---
-        X_cf_tr = np.hstack([CF_tr, E_tr, tr_static[tr_i], tx_tr_sup[:, None]])
-        X_cf_va = np.hstack([CF_va, E_va, tr_static[va_i], tx_va_sup[:, None]])
-        X_cf_al = np.hstack([CF_al, E_al, all_static, tx_al_sup[:, None]])
+        X_nccf_tr = np.hstack([CF_tr, E_tr, tr_static[tr_i], tx_tr_sup[:, None]])
+        X_nccf_va = np.hstack([CF_va, E_va, tr_static[va_i], tx_va_sup[:, None]])
+        X_nccf_al = np.hstack([CF_al, E_al, all_static, tx_al_sup[:, None]])
+        et_nccf = ExtraTreesRegressor(n_estimators=350, max_depth=9, min_samples_leaf=7, max_features=0.45, random_state=342 + fold, n_jobs=-1).fit(X_nccf_tr, fy)
+        sc_nccf = StandardScaler().fit(X_nccf_tr)
+        svr_nccf = SVR(kernel="rbf", C=1.5, epsilon=0.12, gamma="scale").fit(sc_nccf.transform(X_nccf_tr), fy)
+        va_v5_cf = (0.65 * et_nccf.predict(X_nccf_va) + 0.35 * svr_nccf.predict(sc_nccf.transform(X_nccf_va))).astype(np.float32)
+        oof_v5_cf_only[va_i] = va_v5_cf
 
-        et_cf = ExtraTreesRegressor(n_estimators=350, max_depth=9, min_samples_leaf=7, max_features=0.45, random_state=342 + fold, n_jobs=1).fit(X_cf_tr, fy)
-        sc_cf = StandardScaler().fit(X_cf_tr)
-        svr_cf = SVR(kernel="rbf", C=1.5, epsilon=0.12, gamma="scale").fit(sc_cf.transform(X_cf_tr), fy)
-        oof_t1_cf_only[va_i] = (0.65 * et_cf.predict(X_cf_va) + 0.35 * svr_cf.predict(sc_cf.transform(X_cf_va))).astype(np.float32)
-
-        # Score ALL 35,102 movies in fold (using leak-free fold twins tz_al for distillation, and averaging across folds for final!)
-        al_pred_cf_fold = (0.65 * et_cf.predict(X_cf_al) + 0.35 * svr_cf.predict(sc_cf.transform(X_cf_al))).astype(np.float32)
-        al_pred_bge_fold = np.zeros(N_all, dtype=np.float32)
-        al_pred_csb_fold = np.zeros(N_all, dtype=np.float32)
-        al_pred_bge_fold[all_has_bge] = (
-            0.60 * et_bge.predict(X_t1_al[all_has_bge])
-            + 0.28 * svr_bge.predict(sc_t1.transform(X_t1_al[all_has_bge]))
-            + 0.12 * lgb_bge.predict(X_t1_al[all_has_bge])
+        al_nc_cf_fold = (0.65 * et_nccf.predict(X_nccf_al) + 0.35 * svr_nccf.predict(sc_nccf.transform(X_nccf_al))).astype(np.float32)
+        al_nc_bge_fold = np.zeros(N_all, dtype=np.float32)
+        al_nc_csb_fold = np.zeros(N_all, dtype=np.float32)
+        al_nc_bge_fold[all_has_bge] = (
+            0.60 * et_nc.predict(X_nc_al[all_has_bge])
+            + 0.28 * svr_nc.predict(sc_nc.transform(X_nc_al[all_has_bge]))
+            + 0.12 * lgb_nc.predict(X_nc_al[all_has_bge])
         ).astype(np.float32)
-        al_pred_csb_fold[all_has_bge] = (
+        al_nc_csb_fold[all_has_bge] = (
             0.60 * et_csb.predict(X_csb_al[all_has_bge])
             + 0.40 * svr_csb.predict(sc_csb.transform(X_csb_al[all_has_bge]))
         ).astype(np.float32)
 
-        all_pred_cf += al_pred_cf_fold / 5.0
-        all_pred_bge += al_pred_bge_fold / 5.0
-        all_pred_cs_bge += al_pred_csb_fold / 5.0
-        # MP prob on all_df (use X_t1_al where has_bge else neutral BGE)
-        all_pred_mp += mp_clf.predict_proba(X_t1_al)[:, 1].astype(np.float32) / 5.0
+        all_pred_nc_cf += al_nc_cf_fold / 5.0
+        all_pred_nc_bge += al_nc_bge_fold / 5.0
+        all_pred_nc_csb += al_nc_csb_fold / 5.0
+        all_pred_mp_nc += mp_nc_clf.predict_proba(X_nc_al)[:, 1].astype(np.float32) / 5.0
+
+        # --- LETTERBOXD CIRCLE TEACHERS (3-Regime: Circle+CF+BGE, Circle+BGE No-CF, Circle No-BGE!) ---
+        if has_circle:
+            tr_tcs_f = [tr_tconsts[i] for i in tr_i]
+            va_tcs_f = [tr_tconsts[i] for i in va_i]
+            C_tr, _ = tm.compute_fold_circle_features(circle, tr_tcs_f, fy, tr_tcs_f, is_train_self=True, fold_seed=200 + fold)
+            C_va, cov_va = tm.compute_fold_circle_features(circle, tr_tcs_f, fy, va_tcs_f, is_train_self=False)
+            C_al, cov_al = tm.compute_fold_circle_features(circle, tr_tcs_f, fy, all_tconsts, is_train_self=False)
+            oof_c_cov[va_i] = cov_va
+
+            # Regime A: Full Circle + 32M CF + BGE + Meta + Text
+            X_fcb_tr = np.hstack([C_tr, X_nc_tr])
+            X_fcb_va = np.hstack([C_va, X_nc_va])
+            X_fcb_al = np.hstack([C_al, X_nc_al])
+
+            et_fcb = ExtraTreesRegressor(n_estimators=400, max_depth=9, min_samples_leaf=6, max_features=0.45, random_state=442 + fold, n_jobs=-1).fit(X_fcb_tr, fy)
+            sc_fcb = StandardScaler().fit(X_fcb_tr)
+            # Emphasize circle + core CF cols in SVR kernel distance so 60 meta/genre cols don't drown out circle!
+            sw_fcb = np.ones(X_fcb_tr.shape[1], dtype=np.float32)
+            sw_fcb[:10] = 2.4
+            sw_fcb[10:20] = 1.4
+            svr_fcb = SVR(kernel="rbf", C=1.6, epsilon=0.10, gamma="scale").fit(sc_fcb.transform(X_fcb_tr) * sw_fcb, fy)
+            lgb_fcb = lgb.LGBMRegressor(
+                n_estimators=220, learning_rate=0.025, num_leaves=8, max_depth=3,
+                min_child_samples=20, subsample=0.8, subsample_freq=1, colsample_bytree=0.5,
+                reg_alpha=1.2, reg_lambda=12.0, random_state=442 + fold, n_jobs=-1, verbose=-1
+            ).fit(X_fcb_tr, fy)
+            # Clean Circle+CF linear expert (high SNR!)
+            sc_lin = StandardScaler().fit(np.hstack([C_tr, CF_tr]))
+            lin_fcb = RidgeCV(alphas=np.logspace(0.0, 3.0, 16)).fit(sc_lin.transform(np.hstack([C_tr, CF_tr])), fy)
+
+            va_fc_bge = (
+                0.35 * et_fcb.predict(X_fcb_va)
+                + 0.30 * svr_fcb.predict(sc_fcb.transform(X_fcb_va) * sw_fcb)
+                + 0.15 * lgb_fcb.predict(X_fcb_va)
+                + 0.20 * lin_fcb.predict(sc_lin.transform(np.hstack([C_va, CF_va])))
+            ).astype(np.float32)
+
+            mp_fc_clf = lgb.LGBMClassifier(
+                n_estimators=180, learning_rate=0.025, num_leaves=8, max_depth=3,
+                min_child_samples=22, subsample=0.8, subsample_freq=1, colsample_bytree=0.5,
+                reg_alpha=1.2, reg_lambda=12.0, class_weight="balanced", random_state=542 + fold, n_jobs=-1, verbose=-1
+            ).fit(X_fcb_tr, fh.astype(int))
+            va_mp_fc = mp_fc_clf.predict_proba(X_fcb_va)[:, 1].astype(np.float32)
+
+            # Regime B: Circle + BGE + Meta + Text (ZERO MovieLens CF — for 2024–2026!)
+            X_cnb_tr = np.hstack([C_tr, X_csb_tr])
+            X_cnb_va = np.hstack([C_va, X_csb_va])
+            X_cnb_al = np.hstack([C_al, X_csb_al])
+            et_cnb = ExtraTreesRegressor(n_estimators=350, max_depth=9, min_samples_leaf=6, max_features=0.45, random_state=642 + fold, n_jobs=-1).fit(X_cnb_tr, fy)
+            sc_cnb = StandardScaler().fit(X_cnb_tr)
+            sw_cnb = np.ones(X_cnb_tr.shape[1], dtype=np.float32)
+            sw_cnb[:10] = 2.6
+            svr_cnb = SVR(kernel="rbf", C=1.6, epsilon=0.10, gamma="scale").fit(sc_cnb.transform(X_cnb_tr) * sw_cnb, fy)
+            lgb_cnb = lgb.LGBMRegressor(
+                n_estimators=200, learning_rate=0.025, num_leaves=8, max_depth=3,
+                min_child_samples=20, subsample=0.8, subsample_freq=1, colsample_bytree=0.5,
+                reg_alpha=1.2, reg_lambda=12.0, random_state=642 + fold, n_jobs=-1, verbose=-1
+            ).fit(X_cnb_tr, fy)
+            va_cn_bge = (
+                0.42 * et_cnb.predict(X_cnb_va)
+                + 0.38 * svr_cnb.predict(sc_cnb.transform(X_cnb_va) * sw_cnb)
+                + 0.20 * lgb_cnb.predict(X_cnb_va)
+            ).astype(np.float32)
+
+            # Regime B2 & B3: Circle WITHOUT BGE (for <6.5 IMDb / non-BGE movies rated by circle!)
+            X_fcnb_tr = np.hstack([C_tr, X_nccf_tr])
+            X_fcnb_va = np.hstack([C_va, X_nccf_va])
+            X_fcnb_al = np.hstack([C_al, X_nccf_al])
+            et_fcnb = ExtraTreesRegressor(n_estimators=350, max_depth=9, min_samples_leaf=6, max_features=0.45, random_state=742 + fold, n_jobs=-1).fit(X_fcnb_tr, fy)
+            sc_fcnb = StandardScaler().fit(X_fcnb_tr)
+            sw_fcnb = np.ones(X_fcnb_tr.shape[1], dtype=np.float32)
+            sw_fcnb[:10] = 2.4
+            sw_fcnb[10:20] = 1.4
+            svr_fcnb = SVR(kernel="rbf", C=1.6, epsilon=0.10, gamma="scale").fit(sc_fcnb.transform(X_fcnb_tr) * sw_fcnb, fy)
+            va_fc_nobge = (0.52 * et_fcnb.predict(X_fcnb_va) + 0.48 * svr_fcnb.predict(sc_fcnb.transform(X_fcnb_va) * sw_fcnb)).astype(np.float32)
+
+            X_cnnb_tr = np.hstack([C_tr, E_tr, tr_static[tr_i], tx_tr_sup[:, None]])
+            X_cnnb_va = np.hstack([C_va, E_va, tr_static[va_i], tx_va_sup[:, None]])
+            X_cnnb_al = np.hstack([C_al, E_al, all_static, tx_al_sup[:, None]])
+            et_cnnb = ExtraTreesRegressor(n_estimators=300, max_depth=9, min_samples_leaf=6, max_features=0.45, random_state=842 + fold, n_jobs=-1).fit(X_cnnb_tr, fy)
+            sc_cnnb = StandardScaler().fit(X_cnnb_tr)
+            sw_cnnb = np.ones(X_cnnb_tr.shape[1], dtype=np.float32)
+            sw_cnnb[:10] = 2.6
+            svr_cnnb = SVR(kernel="rbf", C=1.6, epsilon=0.10, gamma="scale").fit(sc_cnnb.transform(X_cnnb_tr) * sw_cnnb, fy)
+            va_cn_nobge = (0.52 * et_cnnb.predict(X_cnnb_va) + 0.48 * svr_cnnb.predict(sc_cnnb.transform(X_cnnb_va) * sw_cnnb)).astype(np.float32)
+
+            # Smooth availability-aware OOF blend
+            va_with_c_bge = va_ml_cov * va_fc_bge + (1.0 - va_ml_cov) * va_cn_bge
+            oof_t1_bge[va_i] = (cov_va * va_with_c_bge + (1.0 - cov_va) * va_v5_blend).astype(np.float32)
+
+            va_with_c_nobge = va_ml_cov * va_fc_nobge + (1.0 - va_ml_cov) * va_cn_nobge
+            oof_t1_nobge[va_i] = (cov_va * va_with_c_nobge + (1.0 - cov_va) * va_v5_cf).astype(np.float32)
+            oof_t1_mp[va_i] = (cov_va * va_mp_fc + (1.0 - cov_va) * va_mp_nc).astype(np.float32)
+
+            # Score ALL ~38k movies (only compute Circle models on circle-covered rows for speed!)
+            has_c_al = cov_al > 0
+            c_bge_mask = has_c_al & all_has_bge
+            al_fc_bge_fold = np.zeros(N_all, dtype=np.float32)
+            al_cn_bge_fold = np.zeros(N_all, dtype=np.float32)
+            if c_bge_mask.any():
+                al_fc_bge_fold[c_bge_mask] = (
+                    0.35 * et_fcb.predict(X_fcb_al[c_bge_mask])
+                    + 0.30 * svr_fcb.predict(sc_fcb.transform(X_fcb_al[c_bge_mask]) * sw_fcb)
+                    + 0.15 * lgb_fcb.predict(X_fcb_al[c_bge_mask])
+                    + 0.20 * lin_fcb.predict(sc_lin.transform(np.hstack([C_al[c_bge_mask], CF_al[c_bge_mask]])))
+                ).astype(np.float32)
+                al_cn_bge_fold[c_bge_mask] = (
+                    0.42 * et_cnb.predict(X_cnb_al[c_bge_mask])
+                    + 0.38 * svr_cnb.predict(sc_cnb.transform(X_cnb_al[c_bge_mask]) * sw_cnb)
+                    + 0.20 * lgb_cnb.predict(X_cnb_al[c_bge_mask])
+                ).astype(np.float32)
+
+            al_fc_nobge_fold = np.zeros(N_all, dtype=np.float32)
+            al_cn_nobge_fold = np.zeros(N_all, dtype=np.float32)
+            if has_c_al.any():
+                al_fc_nobge_fold[has_c_al] = (
+                    0.52 * et_fcnb.predict(X_fcnb_al[has_c_al])
+                    + 0.48 * svr_fcnb.predict(sc_fcnb.transform(X_fcnb_al[has_c_al]) * sw_fcnb)
+                ).astype(np.float32)
+                al_cn_nobge_fold[has_c_al] = (
+                    0.52 * et_cnnb.predict(X_cnnb_al[has_c_al])
+                    + 0.48 * svr_cnnb.predict(sc_cnnb.transform(X_cnnb_al[has_c_al]) * sw_cnnb)
+                ).astype(np.float32)
+
+            all_pred_fc_bge += al_fc_bge_fold / 5.0
+            all_pred_cn_bge += al_cn_bge_fold / 5.0
+            all_pred_fc_nobge += al_fc_nobge_fold / 5.0
+            all_pred_cn_nobge += al_cn_nobge_fold / 5.0
+            al_mp_fc_fold = mp_fc_clf.predict_proba(X_fcb_al)[:, 1].astype(np.float32)
+            all_pred_mp_fc += al_mp_fc_fold / 5.0
+
+            # Fold teacher target for Tier 2 distillation (strictly trained ONLY on tr_i!)
+            al_with_c_bge = al_ml_cov * al_fc_bge_fold + (1.0 - al_ml_cov) * al_cn_bge_fold
+            al_no_c_bge = al_ml_cov * al_nc_bge_fold + (1.0 - al_ml_cov) * al_nc_csb_fold
+            al_bge_blend = cov_al * al_with_c_bge + (1.0 - cov_al) * al_no_c_bge
+
+            al_with_c_nobge = al_ml_cov * al_fc_nobge_fold + (1.0 - al_ml_cov) * al_cn_nobge_fold
+            al_nobge_blend = cov_al * al_with_c_nobge + (1.0 - cov_al) * al_nc_cf_fold
+            al_teach_y = np.where(all_has_bge, al_bge_blend, al_nobge_blend).astype(np.float32)
+        else:
+            oof_t1_bge[va_i] = va_v5_blend
+            oof_t1_nobge[va_i] = va_v5_cf
+            oof_t1_mp[va_i] = va_mp_nc
+            al_teach_y = np.where(
+                all_has_bge,
+                al_ml_cov * al_nc_bge_fold + (1.0 - al_ml_cov) * al_nc_csb_fold,
+                al_nc_cf_fold,
+            ).astype(np.float32)
 
         # --- TIER 2: TEACHER-DISTILLED PORTABLE JS SCORER (ZERO LEAKAGE: teacher ONLY saw tr_i!) ---
-        # Target for CF-distilled vocabulary & entity tables: fold teacher prediction on high-CF movies (19k movies incl. IMDb<6.5!)
-        al_cov_cf = np.clip(all_df["ml_count"].to_numpy(dtype=np.float32) / 40.0, 0.0, 1.0)
-        al_teach_y = np.where(
-            all_has_bge,
-            al_cov_cf * al_pred_bge_fold + (1.0 - al_cov_cf) * al_pred_csb_fold,
-            al_pred_cf_fold,
-        ).astype(np.float32)
-
-        # Dual Distilled Text Scorers (fit strictly on unlabeled fold teacher targets -> ZERO overfitting on tr_i!)
         tx_cf_model = Ridge(alpha=5.5).fit(Xtx_all[cf_dist_idx], al_teach_y[cf_dist_idx])
-        tx_bge_model = Ridge(alpha=5.5).fit(Xtx_all[bge_dist_idx], al_pred_csb_fold[bge_dist_idx])
+        tx_bge_model = Ridge(alpha=5.5).fit(Xtx_all[bge_dist_idx], al_nc_csb_fold[bge_dist_idx])
 
         tx_tr_cf = tx_cf_model.predict(Xtx_tr_all[tr_i]).astype(np.float32)
         tx_va_cf = tx_cf_model.predict(Xtx_tr_all[va_i]).astype(np.float32)
@@ -762,7 +923,6 @@ def main():
         tx_va_bge = tx_bge_model.predict(Xtx_tr_all[va_i]).astype(np.float32)
         tx_bge_u = tx_bge_model.predict(Xtx_all[cf_dist_idx]).astype(np.float32)
 
-        # Teacher-Distilled Entity Tables (strictly leak-free!)
         un_res_cf = al_teach_y[cf_dist_idx] - float(al_teach_y[cf_dist_idx].mean())
         dist_tables = fit_distilled_entities(tr_p, f_resid, all_parsed, un_res_cf, cf_dist_idx)
 
@@ -771,7 +931,6 @@ def main():
         DE_va = score_distilled_entities(va_p, dist_tables, is_self=False)
         DE_un = score_distilled_entities(cf_p_sub, dist_tables, is_self=False)
 
-        # Exact 44-dim portable JS feature vector!
         X_live_tr = np.column_stack([DE_tr, tr_static[tr_i][:, LIVE_STATIC_COLS], tx_tr_sup, tx_tr_cf, tx_tr_bge]).astype(np.float32)
         X_live_va = np.column_stack([DE_va, tr_static[va_i][:, LIVE_STATIC_COLS], tx_va_sup, tx_va_cf, tx_va_bge]).astype(np.float32)
         X_live_un = np.column_stack([DE_un, all_static[cf_dist_idx][:, LIVE_STATIC_COLS], tx_al_sup[cf_dist_idx], tx_cf_u, tx_bge_u]).astype(np.float32)
@@ -792,7 +951,6 @@ def main():
         oof_t2_mlp[va_i] = predict_portable_mlp(mlp_models, y_mu_f, y_sd_f, Xl_va_s)
         oof_t2_blend[va_i] = 0.35 * oof_t2_ridge[va_i] + 0.65 * oof_t2_mlp[va_i]
 
-        # Degraded mode test (NO TMDB: zero dop, studio, tmdb_r=imdb_r, tmdb_v=log_votes, diff=0, budget=0)
         X_deg = X_live_va.copy()
         X_deg[:, 3] = 0.0
         X_deg[:, 5] = 0.0
@@ -806,58 +964,99 @@ def main():
 
         print(f"  Fold {fold+1}/5 done in {time.time()-tf:.1f}s (total {time.time()-t_cv:.1f}s)", flush=True)
 
-    # Fit exact linear post-calibration on OOF so BOTH Tier 1 & Tier 2 have slope=1.00, intercept=0.00!
-    t1_slope, t1_int = [float(x) for x in np.polyfit(oof_t1_bge, y_raw, 1)]
-    oof_t1_cal = np.clip(t1_slope * oof_t1_bge + t1_int, 0.5, 5.0)
+    # Fit exact OLS post-calibration on OOF for every regime!
+    v5_slope, v5_int = [float(x) for x in np.polyfit(oof_v5_bge, y_raw, 1)]
+    oof_v5_cal = np.clip(v5_slope * oof_v5_bge + v5_int, 0.5, 5.0)
 
-    t1cf_slope, t1cf_int = [float(x) for x in np.polyfit(oof_t1_cf_only, y_raw, 1)]
-    oof_t1cf_cal = np.clip(t1cf_slope * oof_t1_cf_only + t1cf_int, 0.5, 5.0)
+    v5cf_slope, v5cf_int = [float(x) for x in np.polyfit(oof_v5_cf_only, y_raw, 1)]
+    oof_v5cf_cal = np.clip(v5cf_slope * oof_v5_cf_only + v5cf_int, 0.5, 5.0)
+
+    t1_slope, t1_int = [float(x) for x in np.polyfit(oof_t1_bge, y_raw, 1)]
+    oof_t1_ols = np.clip(t1_slope * oof_t1_bge + t1_int, 0.5, 5.0)
+
+    t1nb_slope, t1nb_int = [float(x) for x in np.polyfit(oof_t1_nobge, y_raw, 1)]
+    oof_t1nb_ols = np.clip(t1nb_slope * oof_t1_nobge + t1nb_int, 0.5, 5.0)
+
+    # Confidence-gated mild variance restoration (+12% spread on high-certainty circle/CF movies!)
+    # Prevents RMSE regression-to-mean from flattening lively 4.2★/1.6★ films into dry 2.8★ averages,
+    # while keeping uncertain cold-start movies strictly at unbiased OLS!
+    tr_ml_cov = np.clip(tr_df["ml_count"].to_numpy(dtype=np.float32) / 40.0, 0.0, 1.0)
+    tr_conf = np.clip(0.85 * oof_c_cov + 0.45 * tr_ml_cov, 0.0, 1.0)
+    SPREAD_BOOST = 0.12
+    oof_t1_cal = np.clip(global_mean + (oof_t1_ols - global_mean) * (1.0 + SPREAD_BOOST * tr_conf), 0.5, 4.95)
+    oof_t1nb_cal = np.clip(global_mean + (oof_t1nb_ols - global_mean) * (1.0 + SPREAD_BOOST * tr_conf), 0.5, 4.95)
 
     t2_slope, t2_int = [float(x) for x in np.polyfit(oof_t2_blend, y_raw, 1)]
     oof_t2_cal = np.clip(t2_slope * oof_t2_blend + t2_int, 0.5, 5.0)
     oof_t2_deg_cal = np.clip(t2_slope * oof_t2_degraded + t2_int, 0.5, 5.0)
 
     print("\n=== STRICT 5-FOLD ZERO-LEAKAGE ACCURACY AUDIT ===", flush=True)
-    m_t1 = eval_accuracy(y_raw, oof_t1_cal, tr_years, "Tier 1: Full v5 (BGE+32M CF)")
-    m_t1cf = eval_accuracy(y_raw, oof_t1cf_cal, tr_years, "Tier 1b: 32M CF (Non-BGE films)")
+    m_v5 = eval_accuracy(y_raw, oof_v5_cal, tr_years, "v5 Baseline (No-Circle BGE+CF)")
+    m_t1_ols = eval_accuracy(y_raw, oof_t1_ols, tr_years, "Tier 1 v6 OLS (Circle+BGE+CF)")
+    m_t1 = eval_accuracy(y_raw, oof_t1_cal, tr_years, "Tier 1 v6 Live (Anti-Dry Cal)")
+    m_t1cf = eval_accuracy(y_raw, oof_t1nb_cal, tr_years, "Tier 1b v6 (Non-BGE films)")
     eval_accuracy(y_raw, oof_t2_ridge, tr_years, "Tier 2 Raw: Distilled JS-Ridge")
     eval_accuracy(y_raw, oof_t2_mlp, tr_years, "Tier 2 Raw: Distilled JS-MLP")
     m_t2 = eval_accuracy(y_raw, oof_t2_cal, tr_years, "Tier 2 Cal: Portable JS Blend")
     m_t2deg = eval_accuracy(y_raw, oof_t2_deg_cal, tr_years, "Tier 2 Degraded (No TMDB)")
 
-    print_calibration(y_raw, oof_t1_cal, "Tier 1 Full v5 (Calibrated)")
+    print_calibration(y_raw, oof_v5_cal, "v5 Baseline (No-Circle)")
+    print_calibration(y_raw, oof_t1_ols, "Tier 1 v6 OLS (Pure MSE)")
+    print_calibration(y_raw, oof_t1_cal, "Tier 1 v6 Expressive (Confidence-Gated)")
     print_calibration(y_raw, oof_t2_cal, "Tier 2 Portable JS (Calibrated)")
 
     # ==========================================================================
-    # Build Final Tier 1 Scores Table for ALL 35,102 Movies
+    # Build Final Tier 1 Scores Table for ALL Movies + Full Tier 2 Portable JS
     # ==========================================================================
-    print("\n[export] Computing final Tier 1 scores for all 35,102 movies + fitting full Tier 2 portable JS scorer...", flush=True)
-    all_cov = np.clip(all_df["ml_count"].to_numpy(dtype=np.float32) / 40.0, 0.0, 1.0)
-    # Use full BGE+CF teacher where BGE exists, and 32M CF+Text teacher elsewhere; calibrate each identically to OOF!
-    all_t1_bge_blend = all_cov * all_pred_bge + (1.0 - all_cov) * all_pred_cs_bge
-    all_t1_bge_cal = np.clip(t1_slope * all_t1_bge_blend + t1_int, 0.5, 4.95)
-    all_t1_cf_cal = np.clip(t1cf_slope * all_pred_cf + t1cf_int, 0.5, 4.95)
-    all_t1_final = np.where(all_has_bge, all_t1_bge_cal, all_t1_cf_cal).astype(np.float32)
+    print(f"\n[export] Computing final Tier 1 scores for all {len(all_df):,} movies + fitting full Tier 2 portable JS scorer...", flush=True)
+    all_circle_disp = tm.compute_full_circle_display(circle, tr_tconsts, y_raw, all_tconsts)
+    all_ml_cov = np.clip(all_df["ml_count"].to_numpy(dtype=np.float32) / 40.0, 0.0, 1.0)
+    all_c_cov = all_circle_disp["cov"]
 
-    # Also compute final full-data Tier 2 Portable JS Scorer (trained on ALL 980 real + 19,000 high-CF teacher movies!)
+    all_nc_bge_blend = all_ml_cov * all_pred_nc_bge + (1.0 - all_ml_cov) * all_pred_nc_csb
+    all_nc_bge_ols = np.clip(v5_slope * all_nc_bge_blend + v5_int, 0.5, 4.95)
+    all_nc_cf_ols = np.clip(v5cf_slope * all_pred_nc_cf + v5cf_int, 0.5, 4.95)
+
+    if has_circle:
+        all_with_c_bge = all_ml_cov * all_pred_fc_bge + (1.0 - all_ml_cov) * all_pred_cn_bge
+        all_t1_bge_raw = all_c_cov * all_with_c_bge + (1.0 - all_c_cov) * all_nc_bge_blend
+        all_t1_bge_ols = np.where(
+            all_c_cov > 0,
+            np.clip(t1_slope * all_t1_bge_raw + t1_int, 0.5, 4.95),
+            all_nc_bge_ols,
+        )
+
+        all_with_c_nobge = all_ml_cov * all_pred_fc_nobge + (1.0 - all_ml_cov) * all_pred_cn_nobge
+        all_t1_nb_raw = all_c_cov * all_with_c_nobge + (1.0 - all_c_cov) * all_pred_nc_cf
+        all_t1_nb_ols = np.where(
+            all_c_cov > 0,
+            np.clip(t1nb_slope * all_t1_nb_raw + t1nb_int, 0.5, 4.95),
+            all_nc_cf_ols,
+        )
+
+        all_t1_ols = np.where(all_has_bge, all_t1_bge_ols, all_t1_nb_ols).astype(np.float32)
+        all_conf = np.clip(0.85 * all_c_cov + 0.45 * all_ml_cov, 0.0, 1.0)
+        all_t1_final = np.clip(
+            global_mean + (all_t1_ols - global_mean) * (1.0 + SPREAD_BOOST * all_conf),
+            0.5,
+            4.95,
+        ).astype(np.float32)
+        all_pred_mp = np.clip(all_c_cov * all_pred_mp_fc + (1.0 - all_c_cov) * all_pred_mp_nc, 0.0, 1.0)
+    else:
+        all_t1_final = np.where(all_has_bge, all_nc_bge_ols, all_nc_cf_ols).astype(np.float32)
+        all_pred_mp = np.clip(all_pred_mp_nc, 0.0, 1.0)
+
+    # Also compute final full-data Tier 2 Portable JS Scorer
     dec_means_full = {
         d: (float(y_raw[tr_decades == d].mean()) if (tr_decades == d).sum() >= 5 else global_mean)
         for d in ("classic", "1980s", "1990s", "2000s", "2010s", "2020s")
     }
     full_resid = y_raw - np.array([dec_means_full[d] for d in tr_decades], dtype=np.float32)
 
-    # Final text models (pruned cleanly to top 1,200 most informative terms for compact JS payload!)
     tx_sup_final = RidgeCV(alphas=np.logspace(-0.5, 2.5, 12)).fit(Xtx_tr_all, y_raw)
     tx_cf_final = Ridge(alpha=5.5).fit(Xtx_all[cf_dist_idx], all_t1_final[cf_dist_idx])
-    tx_bge_final = Ridge(alpha=5.5).fit(Xtx_all[bge_dist_idx], np.clip(t1_slope * all_pred_cs_bge[bge_dist_idx] + t1_int, 0.5, 4.95))
+    tx_bge_final = Ridge(alpha=5.5).fit(Xtx_all[bge_dist_idx], np.clip(v5_slope * all_pred_nc_csb[bge_dist_idx] + v5_int, 0.5, 4.95))
 
-    # Inner-OOF tx_sup on full tr_df so final Ridge/MLP weights on tx_sup don't overfit!
-    tx_sup_oof_full = np.full(N_tr, global_mean, dtype=np.float32)
-    for itr, iva in skf.split(tr_df, strata):
-        m_i = RidgeCV(alphas=np.logspace(-0.5, 2.5, 10)).fit(Xtx_tr_all[itr], y_raw[itr])
-        tx_sup_oof_full[iva] = m_i.predict(Xtx_tr_all[iva]).astype(np.float32)
-
-    # Prune vocabulary to top 1,200 highest combined |coef| terms AND re-fit on pruned vocab for exact Python==JS parity!
     combined_imp = (
         np.abs(tx_sup_final.coef_) / max(float(np.std(tx_sup_final.coef_)), 1e-6)
         + np.abs(tx_cf_final.coef_) / max(float(np.std(tx_cf_final.coef_)), 1e-6)
@@ -867,7 +1066,6 @@ def main():
     feat_names = vec.get_feature_names_out()
     kept_vocab = {feat_names[j]: i for i, j in enumerate(keep_v)}
 
-    # Refit TfidfVectorizer strictly on kept_vocab so L2 normalization in Python == L2 normalization in JS!
     vec_pruned = TfidfVectorizer(
         token_pattern=r"[a-z]{2,}",
         lowercase=True,
@@ -884,18 +1082,16 @@ def main():
 
     tx_sup_p = RidgeCV(alphas=np.logspace(-0.5, 2.5, 12)).fit(Xp_tr, y_raw)
     tx_cf_p = Ridge(alpha=5.5).fit(Xp_all[cf_dist_idx], all_t1_final[cf_dist_idx])
-    tx_bge_p = Ridge(alpha=5.5).fit(Xp_all[bge_dist_idx], np.clip(t1_slope * all_pred_cs_bge[bge_dist_idx] + t1_int, 0.5, 4.95))
+    tx_bge_p = Ridge(alpha=5.5).fit(Xp_all[bge_dist_idx], np.clip(v5_slope * all_pred_nc_csb[bge_dist_idx] + v5_int, 0.5, 4.95))
 
     tx_sup_tr_p = np.full(N_tr, global_mean, dtype=np.float32)
     for itr, iva in skf.split(tr_df, strata):
         m_i = RidgeCV(alphas=np.logspace(-0.5, 2.5, 10)).fit(Xp_tr[itr], y_raw[itr])
         tx_sup_tr_p[iva] = m_i.predict(Xp_tr[iva]).astype(np.float32)
 
-    # Final teacher-distilled entity tables
     un_res_full = all_t1_final[cf_dist_idx] - float(all_t1_final[cf_dist_idx].mean())
     final_dist_tables = fit_distilled_entities(tr_parsed, full_resid, all_parsed, un_res_full, cf_dist_idx)
 
-    # Prune entity tables cleanly (keep |w| >= 0.045, capped per category to keep JSON super lean & fast!)
     ent_caps = {
         "directors": (2400, 0.045),
         "writers": (1400, 0.050),
@@ -909,13 +1105,11 @@ def main():
     exported_entities: dict[str, dict[str, float]] = {}
     for col, (cap, min_abs) in ent_caps.items():
         items = [(k, v) for k, v in final_dist_tables[col].items() if abs(v[0]) >= min_abs]
-        # Prioritize entities the user actually rated OR high effective weight * |affinity|
         items.sort(key=lambda kv: -(abs(kv[1][0]) * math.log1p(kv[1][1])))
         kept = items[:cap]
         pruned_tables[col] = dict(kept)
         exported_entities[col] = {k: round(v[0], 3) for k, v in kept}
 
-    # Build final 44-dim features using THE EXACT PRUNED TABLES & PRUNED VOCAB (guarantees Python == JS parity!)
     cf_p_full = {k: [v[i] for i in cf_dist_idx] for k, v in all_parsed.items()}
     DE_tr_f = score_distilled_entities(tr_parsed, pruned_tables, is_self=True, tr_resid=full_resid)
     DE_un_f = score_distilled_entities(cf_p_full, pruned_tables, is_self=False)
@@ -940,8 +1134,8 @@ def main():
     ridge_final = Ridge(alpha=40.0).fit(X_comb_f, y_comb_f, sample_weight=w_comb_f)
     mlp_final, y_mu_fin, y_sd_fin = train_portable_mlp_models(X_comb_f, y_comb_f, w_comb_f, n_seeds=3, epochs=45)
 
-    # Also score the non-BGE, non-ML (< 10 ML) movies in all_df with Tier 2 as a smooth sanity blend if ml_count == 0 & !has_bge
-    no_cf_no_bge = (~all_has_bge) & (all_df["ml_count"].to_numpy(dtype=np.int32) == 0)
+    # Smooth fallback for non-BGE, non-ML, non-circle movies in all_df
+    no_cf_no_bge = (~all_has_bge) & (all_df["ml_count"].to_numpy(dtype=np.int32) == 0) & (all_circle_disp["count"] == 0)
     if no_cf_no_bge.any():
         nc_idx = np.where(no_cf_no_bge)[0]
         nc_p = {k: [v[i] for i in nc_idx] for k, v in all_parsed.items()}
@@ -954,19 +1148,28 @@ def main():
         nc_pred_raw = 0.35 * ridge_final.predict(X_nc_s) + 0.65 * predict_portable_mlp(mlp_final, y_mu_fin, y_sd_fin, X_nc_s)
         all_t1_final[nc_idx] = np.clip(t2_slope * nc_pred_raw + t2_int, 0.5, 4.95).astype(np.float32)
 
+    # Print catalog rating distribution to confirm ratings are lively & well-spread!
+    cat_tiers = to_tier(all_t1_final)
+    print(
+        f"\n[dist] Catalog ({len(all_t1_final):,} movies): mean={float(all_t1_final.mean()):.2f} std={float(all_t1_final.std()):.2f} "
+        f"| p10={float(np.quantile(all_t1_final, 0.10)):.2f} p90={float(np.quantile(all_t1_final, 0.90)):.2f} "
+        f"| tiers=" + ", ".join(f"{TIER_NAMES[k]}:{int((cat_tiers==k).sum())}" for k in range(5)),
+        flush=True,
+    )
+
     # ==========================================================================
-    # Pack Compact Scores Table (Tier 1) + Portable JS Live Scorer (Tier 2)
+    # Pack Compact Scores Table (Tier 1) + Circle Badges (`c`) + Portable JS (Tier 2)
     # ==========================================================================
     scores_map: dict[str, int] = {}
     twins_map: dict[str, list[int]] = {}
-    tmdb_to_imdb: dict[str, str] = {}
+    circle_map: dict[str, list[int]] = {}
 
-    # Pack pred100 * 100 + mpPct (5-digit integer: e.g. 38572 -> pred=3.85★, mp=72%)
     all_mp_pct = np.clip(np.round(all_pred_mp * 100.0), 0, 99).astype(np.int32)
     all_pred_100 = np.clip(np.round(all_t1_final * 100.0), 50, 495).astype(np.int32)
-    all_tconsts = all_df["tconst"].tolist()
     all_tw_cnt = all_df["twin_count"].to_numpy(dtype=np.int32)
     all_tw_love = np.clip(np.round(all_df["twin_love_raw"].to_numpy(dtype=np.float32)), 0, 100).astype(np.int32)
+    all_c_cnt = all_circle_disp["count"]
+    all_c_avg10 = np.clip(np.round(all_circle_disp["avg"] * 10.0), 5, 50).astype(np.int32)
 
     for i, tc in enumerate(all_tconsts):
         if not tc.startswith("tt"):
@@ -975,8 +1178,9 @@ def main():
         scores_map[num_key] = int(all_pred_100[i]) * 100 + int(all_mp_pct[i])
         if all_tw_cnt[i] >= 8:
             twins_map[num_key] = [int(all_tw_cnt[i]), int(all_tw_love[i])]
+        if all_c_cnt[i] >= 2:
+            circle_map[num_key] = [int(all_c_cnt[i]), int(all_c_avg10[i])]
 
-    # Export pruned vocab as compact array of [idf, wSup, wCf, wBge] keyed by term
     vocab_out: dict[str, list[float]] = {}
     idf_arr = vec_pruned.idf_
     for term, col_i in kept_vocab.items():
@@ -988,13 +1192,17 @@ def main():
         ]
 
     payload = {
-        "version": 1,
+        "version": 2 if has_circle else 1,
         "user": profile["user"],
         "generatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "tiers": TIER_EDGES,
         "stats": {
             "scoredMovies": len(scores_map),
             "twinMovies": len(twins_map),
+            "circleMovies": len(circle_map),
+            "followingActiveRaters": all_circle_disp["active_raters"],
+            "v5BaselineCv": m_v5,
+            "tier1OlsCv": m_t1_ols,
             "tier1Cv": m_t1,
             "tier1NonBgeCv": m_t1cf,
             "tier2LiveCv": m_t2,
@@ -1002,6 +1210,7 @@ def main():
         },
         "s": scores_map,
         "tw": twins_map,
+        "c": circle_map,
         "live": {
             "genres": tm.GENRE_LIST,
             "stopWords": STOP_WORDS,
@@ -1032,12 +1241,12 @@ def main():
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
     size_kb = os.path.getsize(args.out) / 1024.0
-    print(f"\n[done] Wrote live predictor bundle -> {args.out} ({size_kb:.1f} KB) in {time.time()-t0:.1f}s", flush=True)
+    print(f"\n[done] Wrote live predictor bundle -> {args.out} ({size_kb:.1f} KB, circleMovies={len(circle_map):,}) in {time.time()-t0:.1f}s", flush=True)
 
     # ==========================================================================
-    # Famous-Movie Sanity Audit Across ALL 5 Quality Tiers (Tier 1 & Tier 2!)
+    # Famous-Movie + 2024–2026 Modern Sanity Audit Across ALL 5 Quality Tiers!
     # ==========================================================================
-    print("\n=== FAMOUS-MOVIE SANITY AUDIT (TIER 1 PRECOMPUTED vs TIER 2 LIVE JS) ===", flush=True)
+    print("\n=== FAMOUS & 2024–2026 MODERN SANITY AUDIT (TIER 1 vs TIER 2 LIVE JS) ===", flush=True)
     check_titles = [
         ("La Dolce Vita", 1960),
         ("Persona", 1966),
@@ -1046,17 +1255,20 @@ def main():
         ("The Turin Horse", 2011),
         ("Poetry", 2010),
         ("Paterson", 2016),
-        ("Quo Vadis, Aida?", 2020),
-        ("Fireworks", 2023),
+        ("Anora", 2024),
+        ("The Brutalist", 2024),
+        ("Flow", 2024),
+        ("Sentimental Value", 2025),
+        ("Sinners", 2025),
+        ("The Secret Agent", 2025),
+        ("No Other Choice", 2025),
         ("City of God", 2002),
         ("Spider-Man: No Way Home", 2021),
-        ("Guardians of the Galaxy Vol. 3", 2023),
         ("Fast X", 2023),
         ("Morbius", 2022),
         ("Madame Web", 2024),
         ("Transformers: The Last Knight", 2017),
         ("Fifty Shades of Grey", 2015),
-        ("The Room", 2003),
         ("John Wick: Chapter 4", 2023),
         ("The Super Mario Bros. Movie", 2023),
     ]
@@ -1068,7 +1280,9 @@ def main():
         row = all_df.iloc[idx]
         p1 = float(all_t1_final[idx])
         t1_lbl = TIER_NAMES[int(to_tier(np.array([p1]))[0])]
-        # Compute Tier 2 live score for the same movie!
+        cc = int(all_c_cnt[idx])
+        ca = float(all_circle_disp["avg"][idx])
+        c_str = f"circle={cc}({ca:.1f}★)" if cc >= 2 else "circle=0"
         p_one = {k: [v[idx]] for k, v in all_parsed.items()}
         DE_one = score_distilled_entities(p_one, pruned_tables, is_self=False)
         X_one = np.column_stack([
@@ -1080,8 +1294,8 @@ def main():
         p2 = float(np.clip(t2_slope * p2_raw + t2_int, 0.5, 4.95))
         t2_lbl = TIER_NAMES[int(to_tier(np.array([p2]))[0])]
         print(
-            f"  {t_name:32s} ({t_yr}) IMDb={row['imdbRating']:.1f} | "
-            f"Tier1={p1:.2f}★ [{t1_lbl:11s}] | Tier2(Live)={p2:.2f}★ [{t2_lbl:11s}]",
+            f"  {t_name:32s} ({t_yr}) IMDb={row['imdbRating']:.1f} {c_str:14s} | "
+            f"Tier1={p1:.2f}★ [{t1_lbl:11s}] | Tier2={p2:.2f}★ [{t2_lbl:11s}]",
             flush=True,
         )
 
